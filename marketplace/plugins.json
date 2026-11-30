@@ -23,6 +23,25 @@
       ]
     },
     {
+      "name": "zenrubiks",
+      "title": "zenrubiks",
+      "description": "A 3x3 cube to play: smooth turns, orbit with touch or mouse, explicit face controls, scramble, undo, reset and a move count. A zenbot Games plugin and a standalone HTML file.",
+      "author": "Zegoverno",
+      "repository": "https://github.com/Zegoverno/zenrubik",
+      "license": "MIT",
+      "version": "0.1.1",
+      "archive": "https://github.com/Zegoverno/zenrubik/releases/download/v0.1.1/zenrubiks-0.1.1.tgz",
+      "sha256": "816601b8f6b77760f61860babc902d3c4f219a8463e6ce648747977c50f01088",
+      "kernel": [],
+      "contributes": [
+        "games",
+        "commands"
+      ],
+      "categories": [
+        "games"
+      ]
+    },
+    {
       "name": "zensudoku",
       "title": "zensudoku",
       "description": "Sudoku with value, corner and center notes, colors, undo and redo, and hints. A standalone PWA, a zenbot plugin and an MCP App.",
