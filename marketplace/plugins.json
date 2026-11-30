@@ -29,9 +29,9 @@
       "author": "Zegoverno",
       "repository": "https://github.com/Zegoverno/zenrubik",
       "license": "MIT",
-      "version": "0.1.0",
-      "archive": "https://github.com/Zegoverno/zenrubik/releases/download/v0.1.0/zenrubiks-0.1.0.tgz",
-      "sha256": "12d66d10d439f2a21c3cecdf593ccd486f4607226f4b8a0349247b1ef4286be3",
+      "version": "0.1.1",
+      "archive": "https://github.com/Zegoverno/zenrubik/releases/download/v0.1.1/zenrubiks-0.1.1.tgz",
+      "sha256": "816601b8f6b77760f61860babc902d3c4f219a8463e6ce648747977c50f01088",
       "kernel": [],
       "contributes": [
         "games",
