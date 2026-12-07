@@ -240,7 +240,7 @@ pub(crate) async fn list_sessions(State(app): State<AppState>, Query(q): Query<L
 
 #[derive(Deserialize)]
 pub(crate) struct BoardQuery {
-    /// Include archived sessions (and their children).
+    /// The archive instead of the board (`archive`).
     archived: Option<bool>,
     /// Include job runs (kind `job`); false leaves only the owner's sessions and channels.
     jobs: Option<bool>,
@@ -251,9 +251,9 @@ pub(crate) struct BoardQuery {
 const BOARD_SESSIONS: i64 = 200;
 const BOARD_CHILDREN: i64 = 20;
 
-/// The sessions board (`zen`'s home screen): main and job sessions, the latest `BOARD_SESSIONS`,
-/// archived ones only with `?archived=true` (otherwise `archived` counts them and `archived_jobs`
-/// how many of those are job runs), job runs left out with `?jobs=false`, and under each
+/// The sessions board (`zen`'s home screen): open main and job sessions, the latest `BOARD_SESSIONS`
+/// (`archived` counts the archived and `archived_jobs` how many of those are job runs; the archive
+/// itself is `?archived=true`, see `archive`), job runs left out with `?jobs=false`, and under each
 /// its child sessions (subagents, verifiers): the latest `BOARD_CHILDREN` and any running, each
 /// with the task it was given; `children` says how many a session has in all. Each says whether
 /// a turn is running in it right now, and whether it's waiting on the owner: its latest `ask`
@@ -263,15 +263,18 @@ const BOARD_CHILDREN: i64 = 20;
 /// No costs: the board polls this, and they'd double its time.
 pub(crate) async fn board(State(app): State<AppState>, Query(q): Query<BoardQuery>) -> ApiResult<Json<Value>> {
     let archived = q.archived.unwrap_or(false);
+    if archived {
+        return archive(&app, q.jobs.unwrap_or(true)).await;
+    }
     let running: Vec<Uuid> = app.turns.lock().await.keys().copied().collect();
     let rows = sqlx::query(&format!(
         "WITH top AS (
-           SELECT id FROM sessions WHERE parent IS NULL AND ($1 OR NOT archived) AND ($5 OR kind IS NOT 'job') ORDER BY updated_at DESC LIMIT $3
+           SELECT id FROM sessions WHERE parent IS NULL AND NOT archived AND ($4 OR kind IS NOT 'job') ORDER BY updated_at DESC LIMIT $2
          ), kids AS (
            SELECT id FROM (
              SELECT c.id, row_number() OVER (PARTITION BY c.parent ORDER BY c.updated_at DESC) AS n
              FROM sessions c JOIN top ON c.parent = top.id) k
-           WHERE n <= $4 OR id IN (SELECT uuid_blob(value) FROM json_each($2))
+           WHERE n <= $3 OR id IN (SELECT uuid_blob(value) FROM json_each($1))
          )
          SELECT {SESSION_COLUMNS},
            CASE WHEN s.parent IS NOT NULL THEN
@@ -293,7 +296,6 @@ pub(crate) async fn board(State(app): State<AppState>, Query(q): Query<BoardQuer
          WHERE s.id IN (SELECT id FROM top UNION ALL SELECT id FROM kids)
          ORDER BY s.updated_at DESC"
     ))
-    .bind(archived)
     .bind(serde_json::json!(running))
     .bind(BOARD_SESSIONS)
     .bind(BOARD_CHILDREN)
@@ -322,14 +324,40 @@ pub(crate) async fn board(State(app): State<AppState>, Query(q): Query<BoardQuer
             s
         })
         .collect();
-    let mut out = json!({ "sessions": Value::Array(sessions) });
-    if !archived {
-        let (n, jobs): (i64, i64) = sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE kind IS 'job') FROM sessions WHERE parent IS NULL AND archived")
-            .fetch_one(&app.db).await?;
-        out["archived"] = json!(n);
-        out["archived_jobs"] = json!(jobs);
-    }
-    Ok(Json(out))
+    let (n, jobs): (i64, i64) = sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE kind IS 'job') FROM sessions WHERE parent IS NULL AND archived")
+        .fetch_one(&app.db).await?;
+    Ok(Json(json!({ "sessions": Value::Array(sessions), "archived": n, "archived_jobs": jobs })))
+}
+
+/// Most archived sessions `?archived=true` lists, the latest first.
+const ARCHIVE_SESSIONS: i64 = 500;
+
+/// The archive (`?archived=true`): the latest `ARCHIVE_SESSIONS` archived top-level sessions, job
+/// runs left out with `jobs=false`, each with how many children it has. Nothing else: no open
+/// sessions, children, tasks or questions (none is waiting or running), so the web app can refetch
+/// it whenever the board changes.
+async fn archive(app: &AppState, jobs: bool) -> ApiResult<Json<Value>> {
+    let rows = sqlx::query(&format!(
+        "SELECT {SESSION_COLUMNS}, (SELECT count(*) FROM sessions c WHERE c.parent = s.id) AS children
+         FROM sessions s WHERE s.parent IS NULL AND s.archived AND ($1 OR s.kind IS NOT 'job')
+         ORDER BY s.updated_at DESC LIMIT $2"
+    ))
+    .bind(jobs)
+    .bind(ARCHIVE_SESSIONS)
+    .fetch_all(&app.db)
+    .await?;
+    let sessions = rows
+        .iter()
+        .map(|r| {
+            let mut s = session_json(r);
+            s.as_object_mut().map(|o| o.remove("cost"));
+            s["busy"] = json!(false);
+            s["waiting"] = json!(false);
+            s["children"] = json!(r.get::<i64, _>("children"));
+            s
+        })
+        .collect();
+    Ok(Json(json!({ "sessions": Value::Array(sessions) })))
 }
 
 /// The columns `session_json` reads, without the cost (each query computes it its own way).
@@ -850,7 +878,8 @@ mod tests {
         assert!(result["sessions"][0].get("question").is_none());
     }
 
-    /// The archive leaves job runs out on request, so the owner's sessions aren't crowded out.
+    /// The archive holds only archived sessions and leaves job runs out on request, so the owner's
+    /// sessions aren't crowded out.
     #[tokio::test]
     async fn board_leaves_job_runs_out_of_the_archive_on_request() {
         let (_dir, db) = crate::test_util::database().await;
@@ -868,6 +897,9 @@ mod tests {
         assert_eq!(ids(&all).len(), 2, "job runs by default");
         let owners = read(Some(true), Some(false)).await.unwrap().0;
         assert_eq!(ids(&owners), vec![mine.to_string()], "only the owner's with jobs=false");
+        let every = |b: &Value| b["sessions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(every(&owners), vec![mine.to_string()], "the archive holds no open session");
+        assert_eq!(every(&open_board), vec![open.to_string()], "the board holds no archived session");
     }
 
     #[test]
