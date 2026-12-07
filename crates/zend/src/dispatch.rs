@@ -15,7 +15,7 @@ enum FromWorker {
 
 /// The answer to a `tool.call` the kernel doesn't run.
 fn refused(content: impl Into<String>) -> ToolResult {
-    ToolResult { content: content.into(), content_blocks: Vec::new(), is_error: true }
+    ToolResult { content: content.into(), content_blocks: Vec::new(), is_error: true, ui: None }
 }
 
 /// A session's ordered queue of worker notifications.
@@ -313,7 +313,7 @@ async fn run_call(app: &AppState, mind: &Mind, id: Uuid, request: Option<Value>,
     }
     bound_output(&mut out).await;
     let output_bytes = (out.content.len() + out.content_blocks.iter().map(|b| b.to_string().len()).sum::<usize>()) as i64;
-    let result = ToolResult { content: out.content, content_blocks: out.content_blocks, is_error: out.is_error };
+    let result = ToolResult { content: out.content, content_blocks: out.content_blocks, is_error: out.is_error, ui: if out.is_error { None } else { out.ui } };
     // Cut arguments keep the sha256 and size of the whole (masked) arguments under `_full`.
     let recorded = sqlx::query(
         "INSERT INTO tool_calls (session_id, call_id, name, args, is_error, duration_ms, output_bytes, turn_id, result_sha256)

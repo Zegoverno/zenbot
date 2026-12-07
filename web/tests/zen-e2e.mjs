@@ -98,6 +98,10 @@ const untilAsync = async (ok, what) => {
   }
   assert.fail(what);
 };
+// An agent's `call_tool` on a plugin tool with a UI: the kernel keeps the app on the tool-result message.
+const appResult = (id, n, roll) => ({ role: 'toolResult', toolCallId: id, toolName: 'call_tool', content: [{ type: 'text', text: `rolled ${n}: ${roll}` }], isError: false,
+  ui: { plugin: 'zenfx', tool: 'zenfx_roll', uri: 'ui://zenfx/app', arguments: { sides: n }, result: { content: [{ type: 'text', text: `rolled ${n}: ${roll}` }], structuredContent: { sides: n } } } });
+const appCall = (id, n) => ({ type: 'toolCall', id, name: 'call_tool', arguments: { name: 'plugin-zenfx_zenfx_roll', arguments: { sides: n } } });
 /** What the page asked the stand-in kernel to do: new sessions' bodies, agent saves. */
 const created = [];
 /** What the page asked the stand-in kernel's search (api.rs `search_once`). */
@@ -116,7 +120,7 @@ const FIXTURE = `<!doctype html><script>window.earlyBlocked = false; addEventLis
 const { App } = window.__ext;
 const app = new App({ name: 'fx', version: '1.0.0' });
 const $ = (id) => document.getElementById(id);
-const show = () => { const c = app.getHostContext() ?? {}; $('ctx').textContent = 'slot=' + c.zen?.slot + ' pane=' + c.zen?.pane + ' path=' + (c.zen?.path ?? '-') + ' theme=' + c.theme; $('jobs').textContent = 'routines=' + (c.zen?.routines ?? []).map((r) => r.name + ':' + r.state).join(','); };
+const show = () => { const c = app.getHostContext() ?? {}; if (c.zen?.slot === 'chat') document.body.style.minHeight = '900px'; $('ctx').textContent = 'slot=' + c.zen?.slot + ' pane=' + c.zen?.pane + ' path=' + (c.zen?.path ?? '-') + ' theme=' + c.theme; $('jobs').textContent = 'routines=' + (c.zen?.routines ?? []).map((r) => r.name + ':' + r.state).join(','); };
 app.onhostcontextchanged = show;
 app.ontoolresult = (r) => { $('out').textContent = 'result: ' + (r.content?.[0]?.text ?? ''); };
 app.fallbackNotificationHandler = async (n) => {
@@ -274,6 +278,15 @@ const kernel = createServer(async (req, res) => {
       { role: 'assistant', content: [{ type: 'text', text: 'One thing first.' }, { type: 'toolCall', id: 'q1', name: 'mcp__zen__ask', arguments: { questions: [{ question: 'Which evening?', options: ['Friday', 'Saturday'] }] } }], seq: 2 },
       { role: 'toolResult', toolCallId: 'q1', toolName: 'mcp__zen__ask', content: [{ type: 'text', text: 'The questions are shown to the owner.' }], isError: false, seq: 3 },
     ] });
+  if (r === 'GET /api/sessions/s4')
+    return json(res, { ...session('s4', 'Roll twice'), busy: false, tokens: 10, message_count: 6, messages: [
+      { role: 'user', content: 'Roll an 8, then a 3', seq: 1 },
+      { role: 'assistant', content: [{ type: 'text', text: 'First roll.' }, appCall('r1', 8)], seq: 2 },
+      appResult('r1', 8, 4),
+      { role: 'assistant', content: [{ type: 'text', text: 'And the second.' }, appCall('r2', 3)], seq: 4 },
+      appResult('r2', 3, 2),
+      { role: 'assistant', content: [{ type: 'text', text: 'Both rolled.' }], seq: 6 },
+    ] });
   if (r === 'GET /api/sessions/s1')
     return json(res, { ...session('s1', 'Plan the week'), busy: false, tokens: 1200, message_count: 2, messages: [
       { role: 'user', content: 'What is on today?', seq: 1 },
@@ -418,6 +431,16 @@ kernel.on('upgrade', (req, socket) => {
       send({ type: 'busy', busy: true, model: 'faux/smoke' });
       send({ type: 'delta', delta: 'Thinking it over' });
       long = setTimeout(() => {}, 60_000);
+      return;
+    }
+    if (m.text === 'Roll for me') {
+      send({ type: 'message', message: { role: 'user', content: m.text } });
+      send({ type: 'busy', busy: true, model: 'faux/smoke' });
+      send({ type: 'message', message: { role: 'assistant', content: [appCall('r9', 12)] } });
+      send({ type: 'message', message: appResult('r9', 12, 7) });
+      send({ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'Rolled it.' }] } });
+      send({ type: 'end', error: null, turn: { input_tokens: 1, output_tokens: 1 }, next: false });
+      send({ type: 'idle' });
       return;
     }
     if (m.text === 'Ask me') {
@@ -1724,6 +1747,45 @@ try {
   assert.ok(page.url().includes('view=settings'), 'editing USER.md stays in Settings');
   await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Memory', exact: true }).click();
   await page.getByRole('button', { name: /View MEMORY\.md read-only/ }).waitFor();
+
+  // An MCP App an agent's tool call opened is drawn inline in the chat, where the call is: no tab, no
+  // panel, no command. Reopened from the tape (s4: two calls) and live (a turn that calls it).
+  await page.goto(`${base}/?s=s4`);
+  const cards = page.locator('[data-app-card="zenfx"]');
+  await cards.first().waitFor();
+  assert.equal(await cards.count(), 2, 'one inline card per tool call that opened an app');
+  assert.equal(await page.locator('.pane.view').count(), 0, 'no side panel opened for it');
+  assert.equal(await page.locator('.w .wline', { hasText: 'Used a tool' }).count(), 2, 'the folded "Used a tool" line stays above each card');
+  const cardFrame0 = cards.nth(0).frameLocator('iframe[data-plugin="zenfx"]');
+  const cardFrame1 = cards.nth(1).frameLocator('iframe[data-plugin="zenfx"]');
+  await cardFrame0.locator('#out', { hasText: 'result: rolled 8: 4' }).waitFor();
+  await cardFrame1.locator('#out', { hasText: 'result: rolled 3: 2' }).waitFor();
+  await cardFrame0.locator('#ctx', { hasText: 'slot=chat' }).waitFor();
+  const hostHeight = (n) => cards.nth(n).locator('.host').evaluate((el) => Math.round(el.getBoundingClientRect().height));
+  await untilAsync(async () => (await hostHeight(0)) === 640, 'a tall app grows to the cap and scrolls inside');
+  // A tool call from inside a card reaches the kernel through the relay, for this session, and touches only that card.
+  await cardFrame1.getByRole('button', { name: 'Roll', exact: true }).click();
+  await cardFrame1.locator('#out', { hasText: 'rolled 20: 4' }).waitFor();
+  assert.deepEqual(calls.at(-1), { plugin: 'zenfx', tool: 'zenfx_roll', arguments: { sides: 20 }, session: 's4' });
+  assert.equal(await cardFrame0.locator('#out').textContent(), 'result: rolled 8: 4', 'the other card is its own frame');
+  // The phone: the card is the chat column's width, nothing overflows.
+  await page.setViewportSize({ width: 390, height: 800 });
+  await untilAsync(async () => (await cards.nth(0).evaluate((el) => Math.round(el.getBoundingClientRect().width))) <= 390, 'the card fits a phone');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'no sideways scroll at 390px');
+  if (shots) { await cards.nth(0).scrollIntoViewIfNeeded(); await page.screenshot({ path: `${shotDir}/chat-app-card-390.png` }); }
+  await page.setViewportSize({ width: 1300, height: 850 });
+  if (shots) await page.screenshot({ path: `${shotDir}/chat-app-card-1300.png` });
+  // Live: the same card appears the moment the result arrives, with no tab or panel opened.
+  await page.goto(`${base}/?s=s1`);
+  await box.waitFor();
+  await box.fill('Roll for me');
+  await box.press('Enter');
+  await page.locator('[data-app-card="zenfx"]').waitFor();
+  await page.frameLocator('[data-app-card="zenfx"] iframe[data-plugin="zenfx"]').locator('#out', { hasText: 'result: rolled 12: 7' }).waitFor();
+  assert.equal(await page.locator('.pane.view').count(), 0, 'live, no side panel either');
+  // "Open in side panel" is offered, and shows the same app there.
+  await page.locator('[data-app-card="zenfx"]').getByRole('button', { name: 'Open in side panel' }).click();
+  await page.frameLocator('.pane.view iframe[data-plugin="zenfx"]').locator('#out', { hasText: 'result: rolled 12: 7' }).waitFor();
 
   // Settings › Plugins: remove asks first, then the plugin goes.
   await page.goto(`${base}/?view=sessions`);

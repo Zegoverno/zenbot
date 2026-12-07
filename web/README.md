@@ -112,6 +112,12 @@ plugin/tool ownership, visibility, sandbox permissions and recording. `zen://ope
 vault-relative paths through the pane's opener; http(s) links open a separate tab. Host context
 includes theme, styles and `{ zen: { pane, path, mode, slot } }`.
 
+An agent's own call to a plugin tool with a UI (`_meta.ui.resourceUri`) is drawn inline in the chat
+(`McpAppCard.svelte`: the same `PluginFrame`, slot `chat`): the kernel puts the app on the tool-result
+message (`ui`), the page folds it under its "Used a tool" line and the view gets the call's input and
+result. Height follows the view's size-changed notices up to 640 px; the frame never takes the chat
+box's keyboard, and its commands aren't added to the chat's. Slash commands still open the side panel.
+
 Plugin slash commands come from the shared command table (refreshed when plugin state changes).
 Results with a UI resource open in the side panel; otherwise their text appears in chat. The tool
 result must expose `_meta.ui.resourceUri` (or the command table supply `ui`) for this host to locate

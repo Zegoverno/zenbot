@@ -98,7 +98,10 @@ One list per session, in a fixed order (`agent.rs::specs`):
   repository (the vault) when the folder sits inside one, touching only the skills). Enabled
   installed plugin skills join the catalog after agent/global skills, without overriding their domain/name (PLUGINS.md).
 - MCP (`mcp.rs`): `find_tools`, `load_tool`, `call_tool` over the servers in `~/.zenbot/mcp.json`
-  and the agent's own `agents/<name>/mcp.json`.
+  and the agent's own `agents/<name>/mcp.json`. When a plugin's tool declares `_meta.ui.resourceUri` (its own
+  `ui://`) and the agent's `call_tool` on it succeeds, the tool-result message on the tape also carries `ui`
+  (`{ plugin, tool, uri, arguments, result }`, masked, 128 KiB cap; `mcp.rs` `ui_card`) for clients to draw the
+  MCP App inline; the prompt compiler leaves it out.
 - Work: `ask` (questions to the owner), `verify` (`agent.rs`: the kernel runs the checks, a fresh
   verifier session judges the rest), `delegate` (`delegate.rs`: subagents in parallel, each optionally in a `role`
   (`roles.rs`, below; with neither a role nor a model, System One may pick one, `role_pick`); on the task's model, else the role's, else the other agent's, else the roles
@@ -374,7 +377,7 @@ In `~/.zenbot/env`. Read once in `config.rs` (default in brackets):
 release archives and serves `/api/plugins`. `sandbox.rs` pins grants with file descriptors before
 bubblewrap binds them; servers join MCP discovery through `mcp.rs`. Installed state and opener
 defaults live in migration `0007_plugins.sql`. A manifest command's optional `choices` (the first argument's declared values) is validated there too. UI slots, Games and Settings live in
-`web/src/zen/`; `PluginFrame.svelte` hosts opaque-origin MCP Apps. Plugin messages create drafts,
+`web/src/zen/`; `PluginFrame.svelte` hosts opaque-origin MCP Apps, in panes and, as `McpAppCard.svelte`, inline in the chat where an agent's tool call opened one. Plugin messages create drafts,
 never autonomous chat turns. A plugin granted `ai` may sample (`sample`: the kernel's tool-free completion, assist model unless
 its hints name a known one, no token cap) while its AI switch (`plugins.ai_enabled`, migration
 `0008_plugin_ai.sql`, `PATCH { ai }`) is on; each request goes in `plugin_calls`.

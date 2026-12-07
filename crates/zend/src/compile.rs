@@ -281,6 +281,8 @@ pub fn history(blocks: &[Block]) -> (Vec<Value>, Option<SummaryRef>) {
     for b in blocks.iter().filter(|b| b.kind == "message" && b.seq > after) {
         let mut m = b.payload.clone();
         m["seq"] = json!(b.seq);
+        // An MCP App a tool opened is for clients' screens; the model reads the tool's text.
+        if let Some(o) = m.as_object_mut() { o.remove("ui"); }
         out.push(m);
     }
     (out, summary.map(|(r, _, _)| r))

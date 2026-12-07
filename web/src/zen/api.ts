@@ -69,6 +69,8 @@ export interface Message {
   toolCallId?: string;
   toolName?: string;
   isError?: boolean;
+  /** A plugin tool result's MCP App (the kernel keeps it on the message, mcp.rs `ui_card`). */
+  ui?: unknown;
   model?: string;
   provider?: string;
   stopReason?: string;
@@ -222,6 +224,8 @@ export interface MarketEntry {
 export type Install = { needs_approval: true; permissions: string[] } | Plugin;
 /** An MCP `CallToolResult`. */
 export interface ToolResult { content?: { type: string; text?: string }[]; structuredContent?: Record<string, unknown>; isError?: boolean; _meta?: Record<string, unknown>; [k: string]: unknown }
+/** The MCP App an agent's tool call opened: drawn inline in the chat, where the call is. */
+export interface AppCard { plugin: string; tool: string; uri: string; arguments: Record<string, unknown>; result: ToolResult }
 export interface UiResource { uri: string; mimeType?: string; text: string; _meta?: { ui?: { csp?: Csp; permissions?: Record<string, object> } } }
 export interface Csp { connectDomains?: string[]; resourceDomains?: string[]; frameDomains?: string[]; baseUriDomains?: string[] }
 

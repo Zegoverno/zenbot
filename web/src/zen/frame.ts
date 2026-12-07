@@ -10,6 +10,9 @@ import { validKey } from './keys.ts';
 /** The iframe's sandbox: scripts and forms, never same-origin, popups, or top navigation. */
 export const SANDBOX = 'allow-scripts allow-forms';
 
+/** The tallest an MCP App card grows in the chat (px); past it the app scrolls inside its frame. */
+export const CHAT_MAX_HEIGHT = 640;
+
 /** A source a CSP may name: an http(s)/ws(s) origin, `*.` subdomains allowed; nothing else passes. */
 const SOURCE = /^(https?|wss?):\/\/(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*(:\d{1,5})?$/;
 const sources = (list: unknown): string[] => (Array.isArray(list) ? list.filter((s): s is string => typeof s === 'string' && SOURCE.test(s)) : []);

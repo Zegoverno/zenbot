@@ -90,12 +90,14 @@ pub struct ToolOutput {
     pub saved_outputs: Vec<PathBuf>,
     pub content: String,
     pub is_error: bool,
+    /// An MCP App the call opened (mcp.rs `ui_card`), for clients to draw inline; the model never reads it.
+    pub ui: Option<Value>,
 }
 
 impl ToolOutput {
     /// Text only, an error or not.
     pub fn text(content: impl Into<String>, is_error: bool) -> ToolOutput {
-        ToolOutput { content_blocks: Vec::new(), saved_outputs: Vec::new(), content: content.into(), is_error }
+        ToolOutput { content_blocks: Vec::new(), saved_outputs: Vec::new(), content: content.into(), is_error, ui: None }
     }
 
     pub fn ok(content: impl Into<String>) -> ToolOutput {
@@ -415,7 +417,7 @@ async fn read(workspace: &Path, args: &Value, sandbox: Option<&Sandbox>) -> Resu
     if media {
         if let Some((content, content_blocks)) = crate::media::read(&bytes, args).await
             .map_err(|e| err(format!("cannot inspect media: {e:#}")))? {
-            return Ok(ToolOutput { content, content_blocks, saved_outputs: Vec::new(), is_error: false });
+            return Ok(ToolOutput { content, content_blocks, saved_outputs: Vec::new(), is_error: false, ui: None });
         }
     }
     if is_binary(&bytes) {

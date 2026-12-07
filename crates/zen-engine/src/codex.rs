@@ -829,6 +829,7 @@ mod tests {
             content: "[source 4] image".into(),
             content_blocks: vec![image.clone()],
             is_error: false,
+            ..Default::default()
         };
         let live = dynamic_content(&result);
         assert_eq!(live[0]["text"], "[source 4] image");

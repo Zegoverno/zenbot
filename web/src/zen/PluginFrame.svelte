@@ -20,13 +20,16 @@
   // this pane is the focused one); the host sends `zen/command {id}` when one runs and
   // `zen/focus {focused}` when the pane gains or loses the keyboard (it then focuses the iframe).
   // All of it is checked in frame.ts and shown as text only.
+  // Slot `chat` (McpAppCard.svelte): an agent's tool call opened it inline in the conversation. It gets
+  // the call's input and result, reports its height through `onsize`, never takes the chat box's
+  // keyboard and adds no commands (several cards may sit in one chat).
   import { onMount } from 'svelte';
   import { AppBridge, PostMessageTransport, type McpUiHostContext } from '@modelcontextprotocol/ext-apps/app-bridge';
   import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
   import { pluginApi, type ToolResult } from './api.ts';
   import { app, openFile, closeFile, setView, openSession, notice, textField, type Pane } from './app.svelte.ts';
   import { chat, contextImages, keepContextSaving, resultText, uiResource } from './plugins.svelte.ts';
-  import { SANDBOX, validCommands, validKeyEvent, webLink, withCsp, zenNavigation } from './frame.ts';
+  import { CHAT_MAX_HEIGHT, SANDBOX, validCommands, validKeyEvent, webLink, withCsp, zenNavigation } from './frame.ts';
   import { routines as jobs } from './views/routinestore.svelte.ts';
   import { dispatch, focused, focusPane, register, ui as keys, unregister, type PanelKind } from './keys.svelte.ts';
 
@@ -41,6 +44,7 @@
     input,
     result,
     scope,
+    onsize,
   }: {
     plugin: string;
     ui: string;
@@ -48,15 +52,17 @@
     /** The vault-relative file it shows (openers), or null. */
     path?: string | null;
     mode?: 'read' | 'edit';
-    slot: 'view' | 'opener' | 'game' | 'widget';
+    slot: 'view' | 'opener' | 'game' | 'widget' | 'chat';
     title?: string;
     /** A command's arguments and result, sent to the app once it is ready. */
     input?: Record<string, unknown>;
     result?: ToolResult;
     /** The panel it sits in, whose commands it adds to (default: by slot). */
     scope?: PanelKind;
+    /** A chat card (`slot` chat): called with the height the app asks for (`ui/notifications/size-changed`). */
+    onsize?: (height: number) => void;
   } = $props();
-  const where = $derived<PanelKind>(scope ?? (slot === 'widget' ? 'home' : slot === 'game' ? 'games' : slot === 'opener' ? (mode === 'edit' ? 'files-writer' : 'files-reader') : 'plugin'));
+  const where = $derived<PanelKind>(scope ?? (slot === 'chat' ? 'chat' : slot === 'widget' ? 'home' : slot === 'game' ? 'games' : slot === 'opener' ? (mode === 'edit' ? 'files-writer' : 'files-reader') : 'plugin'));
 
   let frame: HTMLIFrameElement | undefined = $state();
   let error = $state('');
@@ -101,11 +107,12 @@
       displayMode: 'inline',
       availableDisplayModes: ['inline'],
       // Host context crosses postMessage: Svelte's state proxy is not structured-cloneable.
-      containerDimensions: { width: dimensions.width, height: dimensions.height },
+      // A chat card grows to what the app asks for, up to the cap the card enforces.
+      containerDimensions: slot === 'chat' ? { width: dimensions.width, maxHeight: CHAT_MAX_HEIGHT } : { width: dimensions.width, height: dimensions.height },
       platform: 'web',
       locale: navigator.language,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      zen: { pane: pane === 'home' ? 'board' : 'side', path, mode, slot, phone, headingFont: getComputedStyle(document.documentElement).getPropertyValue('--serif').trim(), routines: ownRoutines() },
+      zen: { pane: slot === 'chat' ? 'chat' : pane === 'home' ? 'board' : 'side', path, mode, slot, phone, headingFont: getComputedStyle(document.documentElement).getPropertyValue('--serif').trim(), routines: ownRoutines() },
     };
   }
 
@@ -146,7 +153,8 @@
   let wasFocused: boolean | null = null;
   $effect(() => {
     const on = focused() === where;
-    if (!ready || on === wasFocused) return;
+    // A chat card never takes the keyboard from the chat's box.
+    if (!ready || on === wasFocused || slot === 'chat') return;
     wasFocused = on;
     void bridge?.notification({ method: 'zen/focus', params: { focused: on } } as never).catch(() => {});
     if (on) frame?.focus();
@@ -238,10 +246,13 @@
           keepContextSaving(app.session, title, text, contextImages(p.content));
           return {};
         };
+        b.onsizechange = ({ height }) => {
+          if (slot === 'chat' && typeof height === 'number' && Number.isFinite(height) && height > 0) onsize?.(height);
+        };
         b.onloggingmessage = (m) => console.debug(`[${plugin}]`, m.level, m.data);
         b.fallbackNotificationHandler = async (n) => {
           // A Home card doesn't add to Home's commands (several cards would crowd them).
-          if (n.method === 'zen/commands') { if (slot !== 'widget') setCommands(n.params); }
+          if (n.method === 'zen/commands') { if (slot !== 'widget' && slot !== 'chat') setCommands(n.params); }
           else if (n.method === 'zen/key') forwardKey(n.params);
         };
         b.oninitialized = () => {
