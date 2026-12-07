@@ -1,0 +1,4 @@
+[
+  {"when": "greet with the app", "tool": "call_tool", "args": {"name": "plugin-hello_hello_greet", "arguments": {"name": "Agent"}}},
+  {"text": "Greeted."}
+]

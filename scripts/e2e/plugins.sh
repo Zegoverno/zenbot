@@ -74,9 +74,13 @@ plugins_host() {
   check "CLI exposes enabled command" eq "$(ZEN_URL=$URL ZEN_TOKEN=$TOKEN "$BIN/zen" --commands | jq -r '.commands[]|select(.plugin=="hello")|.tool')" hello_greet
   check "CLI executes plugin command" eq "$(ZEN_URL=$URL ZEN_TOKEN=$TOKEN "$BIN/zen" --json hello Terminal | jq -r '.content[0].text')" 'Hello, Terminal!'
   stop_kernel
-  start_kernel "$ws" "" "ZEN_PLUGIN_FILES=$files" "ZEN_ASSIST_MODEL=faux/smoke"
+  start_kernel "$ws" "$(script plugin-app.json)" "ZEN_PLUGIN_FILES=$files" "ZEN_ASSIST_MODEL=faux/smoke"
   r=$(plugin_call hello_greet '{"name":"Restart"}')
   check "installed plugins survive restart" eq "$(jq -r '.content[0].text' <<<"$r")" 'Hello, Restart!'
+  # The agent's own call to a tool whose UI is the plugin's MCP App: the app rides on the tool-result message.
+  r=$(zen ask --json -m faux/smoke "greet with the app")
+  local card="SELECT payload->'ui'->>'plugin' || '|' || (payload->'ui'->>'uri') || '|' || (payload->'ui'->'arguments'->>'name') || '|' || (payload->'ui'->'result'->'content'->0->>'text') FROM tape_events WHERE payload->>'role'='toolResult' AND payload->>'toolName'='call_tool' AND session_id="
+  check "an agent's call to a plugin tool with a UI keeps the app on its tool result" eq "$(q "${card}X'$(jq -r .session_id <<<"$r" | tr -d -)'")" 'hello|ui://hello/app|Agent|Hello, Agent!'
   plugin_api -X DELETE "$URL/api/plugins/hello" >/dev/null
   check "removed registry and defaults" eq "$(plugin_api "$URL/api/plugins" | jq -r '[(.plugins|length),(.defaults|length)]|join("|")')" '0|0'
   check "plugin data retained" test -f "$TMP/home/.zenbot/plugin-data/hello/started.json"
