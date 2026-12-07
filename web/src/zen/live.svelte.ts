@@ -113,6 +113,24 @@ export async function loadArchived(jobs = false) {
   } catch {}
 }
 
+/** Move a session into the archive or out of it now, before the kernel confirms (the next board
+ *  fetch sets the truth; on a failed request call `loadBoard`). */
+export function moveArchived(id: string, archived: boolean) {
+  const from = archived ? board.sessions : board.archived;
+  const s = from.find((x) => x.id === id);
+  if (!s) return;
+  const moved = { ...s, archived, state: 'idle' as State, question: undefined, questions: undefined };
+  if (archived) {
+    board.sessions = board.sessions.filter((x) => x.id !== id);
+    board.archived = [moved, ...board.archived.filter((x) => x.id !== id)];
+  } else {
+    board.archived = board.archived.filter((x) => x.id !== id);
+    board.sessions = [moved, ...board.sessions.filter((x) => x.id !== id)];
+  }
+  board.archivedCount = Math.max(0, board.archivedCount + (archived ? 1 : -1));
+  if (s.kind === 'job') board.archivedJobs = Math.max(0, board.archivedJobs + (archived ? 1 : -1));
+}
+
 export const waitingCount = () => board.sessions.filter((s) => s.state === 'waiting').length;
 export const findSession = (id: string) => [...board.channels, ...board.sessions, ...board.archived].find((s) => s.id === id) ?? null;
 export { ago };
