@@ -1055,24 +1055,25 @@ pub fn result_text(result: &Value) -> String {
     parts.join("\n")
 }
 
-async fn call(app: &App, session: Uuid, full: &str, args: &Value, who: &crate::agents::Agent) -> Result<(String, bool, Vec<Value>, Vec<PathBuf>)> {
+async fn call(app: &App, session: Uuid, full: &str, args: &Value, who: &crate::agents::Agent) -> Result<tools::ToolOutput> {
     let t = lookup(full, who).await?;
     let args = if args.is_null() { json!({}) } else { args.clone() };
     let missing = missing_args(&t.schema, &args);
     if !missing.is_empty() {
         let error = format!("missing required arguments: {} (load_tool shows the parameters)", missing.join(", "));
-        return Ok((error, true, Vec::new(), Vec::new()));
+        return Ok(tools::ToolOutput::error(error));
     }
     let server = visible(who).await.0.into_iter().find(|(n, _)| *n == t.server).map(|(_, s)| s).context("the server went away")?;
+    let sent = args.clone();
     let result = async {
         let (conn, _) = server.ensure().await?;
         if let Some(method) = service_method(&t.name) {
-            let mut result = server.request_inner(&conn, method, args, Some((app, session))).await?;
+            let mut result = server.request_inner(&conn, method, sent, Some((app, session))).await?;
             // Resource contents and prompt messages are preserved as JSON, including metadata.
             if result.get("content").is_none() { result = json!({"structuredContent": result}); }
             Ok(result)
         } else {
-            server.request_inner(&conn, "tools/call", json!({ "name": t.name, "arguments": args }), Some((app, session))).await
+            server.request_inner(&conn, "tools/call", json!({ "name": t.name, "arguments": sent }), Some((app, session))).await
         }
     }
     .await;
@@ -1091,7 +1092,49 @@ async fn call(app: &App, session: Uuid, full: &str, args: &Value, who: &crate::a
             if encoded_bytes <= 10 * 1024 * 1024 * 4 / 3 { content_blocks.push(block.clone()); }
         }
     }
-    Ok((text, result["isError"] == true, content_blocks, saved_outputs))
+    let is_error = result["isError"] == true;
+    let ui = if is_error { None } else { server.cfg.plugin.as_ref().and_then(|p| ui_card(&p.name, &t, &args, &result)) };
+    Ok(tools::ToolOutput { content: text, is_error, content_blocks, saved_outputs, ui })
+}
+
+/// The most a tool-result message carries of an MCP App's result (what clients hand its view).
+const UI_RESULT_MAX: usize = 128 * 1024;
+
+/// The MCP App a plugin tool's call opens, for the chat to draw inline: `{ plugin, tool, uri,
+/// arguments, result: { content, structuredContent, _meta } }`, kept on the tool-result message
+/// (the tape, so a reload draws it again). Only a UI the plugin itself declares (`ui://<plugin>/…`,
+/// on the tool's `_meta.ui.resourceUri`, or on the result's) and only for a tool the model may
+/// call (`_meta.ui.visibility` absent or listing `model`). Strings are masked; a result over
+/// `UI_RESULT_MAX` loses its text (the model has it), and one still over it opens no UI.
+fn ui_card(plugin: &str, t: &ToolEntry, args: &Value, result: &Value) -> Option<Value> {
+    let declared = |m: &Value| m["ui"]["resourceUri"].as_str().or_else(|| m["ui/resourceUri"].as_str()).map(String::from);
+    let uri = declared(&t.meta).or_else(|| declared(&result["_meta"]))?;
+    if !uri.starts_with(&format!("ui://{plugin}/")) || uri.len() > 512 { return None; }
+    if t.meta["ui"]["visibility"].as_array().is_some_and(|v| !v.iter().any(|x| x == "model")) { return None; }
+    let text: Vec<Value> = result["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "text").cloned().collect();
+    let mut card = json!({
+        "plugin": plugin, "tool": t.name, "uri": uri, "arguments": args,
+        "result": { "content": text, "structuredContent": result["structuredContent"], "_meta": result["_meta"] },
+    });
+    mask_strings(&mut card);
+    if card.to_string().len() > UI_RESULT_MAX {
+        card["result"].as_object_mut()?.remove("content");
+    }
+    if card.to_string().len() > UI_RESULT_MAX {
+        tracing::warn!("plugin `{plugin}` tool `{}`: UI result over {UI_RESULT_MAX} bytes; not drawn inline", t.name);
+        return None;
+    }
+    Some(card)
+}
+
+/// Every string of a JSON value, masked of secrets (as tool output is).
+fn mask_strings(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = crate::secrets::mask(s),
+        Value::Array(a) => a.iter_mut().for_each(mask_strings),
+        Value::Object(o) => o.values_mut().for_each(mask_strings),
+        _ => {}
+    }
 }
 
 pub fn find_spec() -> Value {
@@ -1137,7 +1180,7 @@ pub async fn run_tool(app: &App, session: Uuid, who: &crate::agents::Agent, name
             Err(e) => (format!("{e:#}"), true),
         },
         "call_tool" => match call(app, session, args["name"].as_str().unwrap_or(""), &args["arguments"], who).await {
-            Ok((content, is_error, content_blocks, saved_outputs)) => return Some(tools::ToolOutput { content, is_error, content_blocks, saved_outputs }),
+            Ok(out) => return Some(out),
             Err(e) => (format!("call_tool failed: {e:#}"), true),
         },
         _ => return None,
@@ -1212,6 +1255,42 @@ async fn signed_in(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(meta: Value) -> ToolEntry {
+        ToolEntry { server: "plugin-fit".into(), name: "today".into(), description: String::new(), schema: json!({}), meta }
+    }
+
+    #[test]
+    fn a_plugin_tool_with_its_own_ui_opens_it_inline() {
+        let result = json!({ "content": [{ "type": "text", "text": "board" }, { "type": "image", "data": "AAAA" }], "structuredContent": { "n": 1 }, "_meta": { "x": 1 } });
+        let t = entry(json!({ "ui": { "resourceUri": "ui://fit/app" } }));
+        let card = ui_card("fit", &t, &json!({ "date": "2026-12-07" }), &result).expect("a card");
+        assert_eq!(card["plugin"], "fit");
+        assert_eq!(card["tool"], "today");
+        assert_eq!(card["uri"], "ui://fit/app");
+        assert_eq!(card["arguments"]["date"], "2026-12-07");
+        assert_eq!(card["result"]["structuredContent"]["n"], 1);
+        assert_eq!(card["result"]["content"].as_array().unwrap().len(), 1, "text only");
+        // The result's own `_meta` can name it when the tool's doesn't.
+        let by_result = json!({ "content": [], "_meta": { "ui": { "resourceUri": "ui://fit/app" } } });
+        assert!(ui_card("fit", &entry(json!(null)), &json!({}), &by_result).is_some());
+    }
+
+    #[test]
+    fn another_plugins_or_hidden_or_oversize_ui_is_not_drawn() {
+        let result = json!({ "content": [{ "type": "text", "text": "x" }], "structuredContent": {} });
+        let other = entry(json!({ "ui": { "resourceUri": "ui://other/app" } }));
+        assert!(ui_card("fit", &other, &json!({}), &result).is_none(), "only the plugin's own ui://");
+        assert!(ui_card("fit", &entry(json!({})), &json!({}), &result).is_none(), "no UI declared");
+        let app_only = entry(json!({ "ui": { "resourceUri": "ui://fit/app", "visibility": ["app"] } }));
+        assert!(ui_card("fit", &app_only, &json!({}), &result).is_none(), "a tool for the UI alone");
+        let t = entry(json!({ "ui": { "resourceUri": "ui://fit/app" } }));
+        let big = json!({ "content": [{ "type": "text", "text": "y".repeat(UI_RESULT_MAX) }], "structuredContent": { "n": 1 } });
+        let card = ui_card("fit", &t, &json!({}), &big).expect("the text is dropped, the data kept");
+        assert!(card["result"].get("content").is_none());
+        let huge = json!({ "structuredContent": { "n": "z".repeat(UI_RESULT_MAX) } });
+        assert!(ui_card("fit", &t, &json!({}), &huge).is_none());
+    }
 
     fn http_server(url: &str) -> Server {
         let (configs, problems) = parse_config(&json!({"mcpServers":{"fixture":{"url":url}}}).to_string());

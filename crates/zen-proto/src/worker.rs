@@ -234,6 +234,10 @@ pub struct ToolResult {
     pub content: String,
     #[serde(deserialize_with = "or_default")]
     pub is_error: bool,
+    /// An MCP App the call opened (`{ plugin, tool, uri, arguments, result }`, mcp.rs): the worker
+    /// puts it on the tool-result message for clients to draw inline. Never part of what the model reads.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_default")]
+    pub ui: Option<Value>,
 }
 
 impl ToolResult {

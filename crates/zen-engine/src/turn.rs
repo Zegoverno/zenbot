@@ -418,10 +418,14 @@ impl TurnCtx {
             // A failed command or tool may still have changed external state before failing.
             self.captured.lock().await.uncertain_tool = true;
         }
-        let message = json!({
+        let mut message = json!({
             "role": "toolResult", "toolCallId": call_id, "toolName": name,
             "content": result.blocks(), "isError": result.is_error, "timestamp": now_ms()
         });
+        // An MCP App the call opened: kept on the tape for clients; the kernel leaves it out of the prompt.
+        if let Some(ui) = result.ui.as_ref().filter(|_| !result.is_error) {
+            message["ui"] = ui.clone();
+        }
         self.notify(TurnEvent::Message { message }).await;
         flight.complete();
         result
