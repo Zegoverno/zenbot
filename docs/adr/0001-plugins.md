@@ -184,6 +184,11 @@ or archive can be added too, for development.
   context with that session's next prompt.
 - Slash commands from plugins call the tool and show its UI in the side panel (or the result text
   when it has none). In Matrix they return the result text.
+- When the **agent** calls a plugin tool that declares `_meta.ui.resourceUri` (its own `ui://`), the
+  kernel keeps the app (plugin, tool, uri, arguments, result) on the tool-result message and the web
+  chat draws it as an inline card where the call is (amended 2026-12-07): the same host as a panel,
+  `displayMode` inline, the view sent the call's input and result, height from its size-changed
+  notices up to a cap. Matrix keeps the text result.
 - Keys and commands: zenbot is driven by keyboard alone (ring, Ctrl+K command list, `?`, one focused
   panel at a time), and a plugin UI takes part through the `zen/commands`, `zen/key`, `zen/command`
   and `zen/focus` notifications over the same channel. The host validates each strictly, shows the

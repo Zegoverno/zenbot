@@ -2,7 +2,7 @@
 // owner and kernel prompts, assistant Markdown, runs of tool calls ("Work") with their results,
 // questions, command output and dim notes. Pure helpers; Chat.svelte holds the state.
 
-import type { Block, Message, TurnRecord } from '../api.ts';
+import type { AppCard, Block, Message, ToolResult, TurnRecord } from '../api.ts';
 
 export interface Step {
   name: string;
@@ -16,6 +16,8 @@ export interface Result {
   /** All non-empty lines (the first 3 show; a click shows the rest). */
   lines: string[];
   error: boolean;
+  /** The MCP App the call opened, drawn inline under its Work line. */
+  ui?: AppCard;
 }
 
 export type Sty = 'dim' | 'warn' | 'err' | 'accent' | 'plain';
@@ -82,7 +84,19 @@ export function toolCalls(m: Message): Block[] {
 
 export function resultOf(m: Message): Result {
   const lines = clean(textOf(m.content)).split('\n').filter((l) => l.trim() !== '');
-  return { lines, error: m.isError === true };
+  const ui = m.isError === true ? null : appCardOf(m.ui);
+  return { lines, error: m.isError === true, ...(ui ? { ui } : {}) };
+}
+
+/** The MCP App on a tool-result message, if it is well formed and names its own plugin's `ui://`. */
+export function appCardOf(v: unknown): AppCard | null {
+  const c = v as Partial<AppCard> | null | undefined;
+  if (!c || typeof c !== 'object') return null;
+  const { plugin, tool, uri, result } = c;
+  if (typeof plugin !== 'string' || typeof tool !== 'string' || typeof uri !== 'string' || !uri.startsWith(`ui://${plugin}/`)) return null;
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
+  const args = c.arguments && typeof c.arguments === 'object' && !Array.isArray(c.arguments) ? c.arguments : {};
+  return { plugin, tool, uri, arguments: args, result: result as ToolResult };
 }
 
 /** Tokens of one model call (cache reads and writes included). */

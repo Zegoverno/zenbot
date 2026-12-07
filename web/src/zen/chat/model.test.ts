@@ -58,3 +58,18 @@ describe('drafts', () => {
     expect(M.loadDraft('s1')).toBe('x');
   });
 });
+
+describe('an agent tool result with an MCP App', () => {
+  const ui = { plugin: 'fit', tool: 'today', uri: 'ui://fit/app', arguments: { date: '2026-12-07' }, result: { structuredContent: { a: 1 } } };
+  const message = (extra: object) => ({ role: 'toolResult' as const, seq: 3, toolCallId: 'c1', content: [{ type: 'text', text: 'board' }], ...extra });
+  it('keeps a well-formed app on the result, and only the plugin\'s own ui://', () => {
+    expect(M.resultOf(message({ ui })).ui).toEqual(ui);
+    expect(M.resultOf(message({})).ui).toBeUndefined();
+    for (const bad of [{ ...ui, uri: 'ui://other/app' }, { ...ui, uri: 'https://x.test/app' }, { ...ui, result: null }, { ...ui, plugin: 3 }, 'x', null]) {
+      expect(M.resultOf(message({ ui: bad })).ui, JSON.stringify(bad)).toBeUndefined();
+    }
+  });
+  it('shows no app for a failed call', () => {
+    expect(M.resultOf(message({ ui, isError: true })).ui).toBeUndefined();
+  });
+});

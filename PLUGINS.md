@@ -169,6 +169,16 @@ off for this plugin".
   a screenshot of what the user pointed at reaches it. `app.sendMessage(...)` posts into the chat
   when the user asks for help.
 
+### In the chat
+
+When the owner's agent calls one of your tools and the tool declares `_meta.ui.resourceUri` (a
+`ui://<your-plugin>/…` URI; with `visibility` absent or listing `model`), zenbot draws your UI as a
+card in the conversation where the call is, with the call's arguments (`ontoolinput`) and result
+(`ontoolresult`: `content`, `structuredContent`, `_meta`) and `displayMode: "inline"`. The card is as wide
+as the chat column and as tall as your `ui/notifications/size-changed` asks, up to 640 px, then it
+scrolls inside. Your tool calls from it work as in any panel. The chat keeps the app with the tool
+result (up to 128 KiB), so reopening the session draws it again; Matrix shows the text result.
+
 ### Keys and commands
 
 zenbot can be driven by keyboard alone: a quick-control ring and a command list (Ctrl+K) show the

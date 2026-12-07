@@ -16,9 +16,11 @@
   // no argument and with declared `choices`, it opens a picker of them first: a choice runs it, one
   // with `then` goes to the composer to finish); a plugin UI's `sendMessage` queues an
   // owner-reviewed draft here (`chat.queue`), and what plugin UIs put in the model context shows
-  // as a removable chip above the box and goes with the next prompt (plugins.svelte.ts).
+  // as a removable chip above the box and goes with the next prompt (plugins.svelte.ts). An agent's own
+  // call to a plugin tool with a UI shows that app inline under its folded line (McpAppCard).
   import { onMount, tick } from 'svelte';
   import { zen, files, commands, upload, short, readOnly, AGENT_NAME, pluginApi, type Command, type Message, type Outcome, type QueuedPrompt, type SessionDetail, type ZenEvent } from './api.ts';
+  import McpAppCard from './McpAppCard.svelte';
   import { chat, contexts, contextSaving, dropContext, plugins, resultText, showPanel, takeContext, toolArgs, uiOf } from './plugins.svelte.ts';
   import { app, board as toBoard, openSession, sessionStarted, openFile, openDir, pickTab, openTab, settings, notice, typing, tilde, closeChat, goBack, openSub, showFile } from './app.svelte.ts';
   import { commands as registerCommands, cursorRow, focused, moveCursor, pressCursor } from './keys.svelte.ts';
@@ -1538,6 +1540,10 @@
                 {/if}
               </div>
             {/if}
+            <!-- An MCP App a step opened: inline, below the folded line, even while the turn runs. -->
+            {#each e.steps as s, j (j)}
+              {#if s.result?.ui}<McpAppCard card={s.result.ui} />{/if}
+            {/each}
           {:else if e.k === 'result'}
             <pre class="out" class:bad={e.result.error}>{e.result.lines.slice(0, 3).join('\n')}{e.result.lines.length > 3 ? `\n… ${e.result.lines.length - 3} more lines` : ''}</pre>
           {:else if e.k === 'line'}
