@@ -721,6 +721,7 @@ mod tests {
             content: "[source 4] image".into(),
             content_blocks: vec![json!({"type":"image","mimeType":"image/png","data":"AAAA"})],
             is_error: false,
+            ..Default::default()
         };
         let blocks = result.blocks();
         assert_eq!(blocks[0]["text"], "[source 4] image");
