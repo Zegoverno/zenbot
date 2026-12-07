@@ -1024,6 +1024,12 @@ try {
   await page.keyboard.press('Escape');
   await page.keyboard.press('x');
   await until(() => patched.some((p) => p.id === 's1' && p.archived === true), 'x archives the chat');
+  await page.keyboard.press('g');
+  await page.keyboard.press('s');
+  // Archived at once, before the kernel's board says so (this stand-in never does): the row leaves
+  // the open list and the archive counts it.
+  assert.equal(await page.locator('.srow', { hasText: 'Plan the week' }).count(), 0, 'an archived chat leaves the list at once');
+  assert.equal((await page.locator('.grp.toggle .cnt').textContent()).trim(), '2', 'and the archive counts it at once');
   await page.goto(`${base}/?s=s1`);
   await page.locator('textarea').first().waitFor();
 

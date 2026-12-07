@@ -23,7 +23,7 @@
   import { app, board as toBoard, openSession, sessionStarted, openFile, openDir, pickTab, openTab, settings, notice, typing, tilde, closeChat, goBack, openSub, showFile } from './app.svelte.ts';
   import { commands as registerCommands, cursorRow, focused, moveCursor, pressCursor } from './keys.svelte.ts';
   import { onTopic } from './events.svelte.ts';
-  import { me, board, agents, agentOf, models, modelOf, kids, loadKid, loadIdeas, stepOf, clock, EFFORT, effortName, type Sugg } from './live.svelte.ts';
+  import { me, board, agents, agentOf, models, modelOf, kids, loadKid, loadIdeas, loadBoard, moveArchived, stepOf, clock, EFFORT, effortName, type Sugg } from './live.svelte.ts';
   import { render as mdRender } from './md.ts';
   import * as M from './chat/model.ts';
 
@@ -949,9 +949,12 @@
   async function archive(o: string, note: string, rating?: number) {
     if (!sid) return notice('nothing to archive yet');
     const out = o === '-' ? undefined : (o as Outcome);
-    const s = await zen.update(sid, { archived: true, ...(out ? { outcome: out } : {}), ...(note ? { note } : {}), ...(rating ? { rating } : {}) });
+    moveArchived(sid, true);
+    let s;
+    try { s = await zen.update(sid, { archived: true, ...(out ? { outcome: out } : {}), ...(note ? { note } : {}), ...(rating ? { rating } : {}) }); }
+    catch (e) { void loadBoard(); throw e; }
     const me_ = sid;
-    const undo = () => { void zen.update(me_, { archived: false }).then(() => openSession(me_)).catch((e) => notice(String((e as Error).message ?? e))); };
+    const undo = () => { moveArchived(me_, false); void zen.update(me_, { archived: false }).then(() => openSession(me_)).catch((e) => { void loadBoard(); notice(String((e as Error).message ?? e)); }); };
     const label = OUTCOMES.find((x) => x.v === o)?.l.toLowerCase();
     const stars = rating ? ` · ${rating}/10` : '';
     if (o === 'partial') {

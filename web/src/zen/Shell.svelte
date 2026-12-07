@@ -39,7 +39,7 @@
   import { ICONS } from './icons.ts';
   import { commands as registerCommands, ui, install, setPanes, focusPane, focused, toggleFocus, toggleSide, filesPanel, cursorRow, moveCursor, pressCursor, findCursor, GOTO, type PanelKind } from './keys.svelte.ts';
   import { app, start, pickTab, openTab, openSession, closeChat, showFile, split as isSplit, tabOn, notice, setAgent } from './app.svelte.ts';
-  import { me, board, agents, agentOf, kids, loadKid, loadMe, loadBoard, loadArchived, loadAgents, loadModels, waitingCount, findSession, type Session } from './live.svelte.ts';
+  import { me, board, agents, agentOf, kids, loadKid, loadMe, loadBoard, loadArchived, moveArchived, loadAgents, loadModels, waitingCount, findSession, type Session } from './live.svelte.ts';
   import { chat, findView, games, loadPlugins, panel, plugins, views as pluginViews } from './plugins.svelte.ts';
   import { onTopic, startLive } from './events.svelte.ts';
   import { render as mdRender } from './md.ts';
@@ -318,11 +318,10 @@
     const s = curSession();
     if (!s) return void notice('Pick a session first (j / k)');
     try {
+      moveArchived(s.id, true);
       await zen.update(s.id, { archived: true });
-      await loadBoard();
-      if (showArchived) void loadArchived(archivedJobs);
-      notice(`Archived “${s.title}”`, 6000, () => { void zen.update(s.id, { archived: false }).then(() => loadBoard()).catch((e) => notice(String((e as Error).message ?? e))); });
-    } catch (e) { notice(String((e as Error).message ?? e)); }
+      notice(`Archived “${s.title}”`, 6000, () => { moveArchived(s.id, false); void zen.update(s.id, { archived: false }).catch((e) => { void loadBoard(); notice(String((e as Error).message ?? e)); }); });
+    } catch (e) { void loadBoard(); notice(String((e as Error).message ?? e)); }
   }
   const searchSessions = () => document.querySelector<HTMLInputElement>('[data-pane] .vsearch input')?.focus();
   registerCommands('sessions', () => [
@@ -357,11 +356,17 @@
     void loadAgents();
     void loadModels();
     void loadRoutines();
-    void loadBoard();
+    // The archive is loaded in the background, so opening it shows it at once.
+    void loadBoard().then(() => loadArchived(archivedJobs));
     // Live: the stores refetch when the kernel says their topic changed (events.svelte.ts).
     const stopLive = startLive();
     const offs = [
-      onTopic('board', () => { void loadBoard(); if (showArchived) void loadArchived(archivedJobs); }),
+      // The archive is refetched only when it can have changed: its count moved, or a resync.
+      onTopic('board', async (evs) => {
+        const before = board.archivedCount;
+        await loadBoard();
+        if (showArchived && (board.archivedCount !== before || evs.some((e) => e.topic === 'resync'))) void loadArchived(archivedJobs);
+      }),
       // An agent's files (roles.toml, IDENTITY.md, agent.toml), and who of them is busy (board).
       onTopic('agents', loadAgents),
       onTopic('board', loadAgents, 1000),
