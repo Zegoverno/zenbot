@@ -1364,7 +1364,8 @@ mod tests {
         assert!(conn.usable());
         // A message past the limit fails the call, and the next one starts a new session.
         let big = server.operate(&conn, "tools/call", json!({"name":"huge","arguments":{}}), None).await.unwrap_err();
-        assert!(format!("{big:#}").to_lowercase().contains("line length") || format!("{big:#}").contains("exceed"), "{big:#}");
+        assert!(format!("{big:#}").contains("over 8 MB"), "{big:#}");
+        assert!(!conn.usable());
     }
 
     #[tokio::test]
