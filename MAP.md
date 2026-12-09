@@ -299,6 +299,7 @@ choice with `then` fills the composer instead of running) and Matrix and `zen` a
 | `bin/`, `version`, `web.version`, `upgrades/`, `upgrade.log`, `backups/` | the installed binaries, web app and upgrades |
 | `engine/` | the engines' own working folders |
 | `matrix/`, `matrix.env` | the Matrix bridge (private) |
+| `browser/profile/`, `browser/lists.json` | the VM browser's profile (cookies and logins: private) and the Browser tab's Favorites and To-read lists |
 
 ## Database
 
