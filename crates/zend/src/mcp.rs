@@ -255,6 +255,9 @@ struct Shared {
     /// (legacy protocols) names no call, so it is answered only when exactly one is running.
     calls: std::sync::Mutex<HashMap<u64, Interactive>>,
     next_call: AtomicU64,
+    /// Set when a remote answer went over `MAX_MESSAGE`: rmcp reports that only as a closed
+    /// transport, so the call's error names the size from this.
+    oversize: AtomicBool,
 }
 
 /// zenbot as an MCP client: what it offers a server and how it answers what the server asks.
@@ -379,6 +382,7 @@ struct ZenHttp {
     name: String,
     url: String,
     token: Arc<Mutex<Option<auth::Token>>>,
+    shared: Arc<Shared>,
 }
 
 type HttpError = StreamableHttpError<reqwest13::Error>;
@@ -386,6 +390,19 @@ type HttpError = StreamableHttpError<reqwest13::Error>;
 impl ZenHttp {
     async fn bearer(&self) -> Result<Option<String>, HttpError> {
         auth::bearer(self.oauth.as_ref(), &self.name, &self.url, &self.token).await.map_err(|e| StreamableHttpError::UnexpectedServerResponse(format!("{e:#}").into()))
+    }
+
+    /// The event stream, noting an event over the size limit (rmcp's error says "exceeded the
+    /// maximum size") in `shared.oversize`.
+    fn watch(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
+        let shared = self.shared.clone();
+        futures_util::StreamExt::boxed(futures_util::StreamExt::inspect(stream, move |item| {
+            if let Err(e) = item {
+                if format!("{e}").contains("exceeded the maximum size") {
+                    shared.oversize.store(true, Ordering::SeqCst);
+                }
+            }
+        }))
     }
 
     /// `send` with the current token; on a 401, once more with a refreshed one.
@@ -415,7 +432,14 @@ impl StreamableHttpClient for ZenHttp {
     }
 
     async fn post_message_with_response_limits(&self, uri: Arc<str>, message: ClientJsonRpcMessage, session_id: Option<Arc<str>>, _auth_header: Option<String>, custom_headers: HashMap<HeaderName, HeaderValue>, limits: StreamableHttpResponseLimits) -> Result<StreamableHttpPostResponse, HttpError> {
-        self.with_token(|token| self.inner.post_message_with_response_limits(uri.clone(), message.clone(), session_id.clone(), token, custom_headers.clone(), limits)).await
+        match self.with_token(|token| self.inner.post_message_with_response_limits(uri.clone(), message.clone(), session_id.clone(), token, custom_headers.clone(), limits)).await {
+            Err(e @ StreamableHttpError::ResponseBodyTooLarge { .. }) => {
+                self.shared.oversize.store(true, Ordering::SeqCst);
+                Err(e)
+            }
+            Ok(StreamableHttpPostResponse::Sse(stream, id)) => Ok(StreamableHttpPostResponse::Sse(self.watch(stream), id)),
+            other => other,
+        }
     }
 
     async fn delete_session(&self, uri: Arc<str>, session_id: Arc<str>, _auth_header: Option<String>, custom_headers: HashMap<HeaderName, HeaderValue>) -> Result<(), HttpError> {
@@ -427,7 +451,7 @@ impl StreamableHttpClient for ZenHttp {
     }
 
     async fn get_stream_with_max_sse_event_size(&self, uri: Arc<str>, session_id: Option<Arc<str>>, last_event_id: Option<String>, _auth_header: Option<String>, custom_headers: HashMap<HeaderName, HeaderValue>, max_sse_event_size: usize) -> Result<BoxedSseResponse, HttpError> {
-        self.with_token(|token| self.inner.get_stream_with_max_sse_event_size(uri.clone(), session_id.clone(), last_event_id.clone(), token, custom_headers.clone(), max_sse_event_size)).await
+        self.with_token(|token| self.inner.get_stream_with_max_sse_event_size(uri.clone(), session_id.clone(), last_event_id.clone(), token, custom_headers.clone(), max_sse_event_size)).await.map(|s| self.watch(s))
     }
 }
 
@@ -658,7 +682,7 @@ impl Server {
         let stdin = child.stdin.take().context("no stdin")?;
         let stdout = child.stdout.take().context("no stdout")?;
         let transport = AsyncRwTransport::new_client(stdout, stdin).with_max_line_length(MAX_MESSAGE);
-        self.open(transport, sampling, Some((group, child))).await
+        self.open(transport, sampling, Some((group, child)), Arc::new(Shared::default())).await
     }
 
     /// Start a remote server's MCP session (streamable HTTP, `headers`, OAuth by `ZenHttp`).
@@ -671,18 +695,18 @@ impl Server {
             headers.append(name, value);
         }
         let inner = reqwest13::Client::builder().redirect(reqwest13::redirect::Policy::none()).connect_timeout(Duration::from_secs(10)).default_headers(headers).build()?;
-        let http = ZenHttp { inner, oauth: self.cfg.oauth.clone(), name: self.cfg.name.clone(), url: url.to_string(), token: self.auth.clone() };
+        let shared = Arc::new(Shared::default());
+        let http = ZenHttp { inner, oauth: self.cfg.oauth.clone(), name: self.cfg.name.clone(), url: url.to_string(), token: self.auth.clone(), shared: shared.clone() };
         let config = StreamableHttpClientTransportConfig::with_uri(url).max_json_response_size(MAX_MESSAGE).max_sse_event_size(MAX_MESSAGE);
-        self.open(StreamableHttpClientTransport::with_client(http, config), None, None).await
+        self.open(StreamableHttpClientTransport::with_client(http, config), None, None, shared).await
     }
 
     /// Run MCP's startup on `transport`: discovery or `initialize`, within the server's timeout.
-    async fn open<T, E, A>(&self, transport: T, sampling: Option<String>, process: Option<(tools::GroupKill, Child)>) -> Result<Arc<Conn>>
+    async fn open<T, E, A>(&self, transport: T, sampling: Option<String>, process: Option<(tools::GroupKill, Child)>, shared: Arc<Shared>) -> Result<Arc<Conn>>
     where
         T: IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let shared = Arc::new(Shared::default());
         let client = Client { server: self.cfg.name.clone(), sampling, timeout: self.cfg.timeout, shared: shared.clone() };
         let started = tokio::time::timeout(self.cfg.timeout, client.serve_with_lifecycle(transport, lifecycle())).await.map_err(|_| anyhow!("no answer within {}s", self.cfg.timeout.as_secs()))?;
         let service = started.map_err(|e| {
@@ -781,6 +805,8 @@ impl Server {
                 }
                 Err(match e {
                     ServiceError::McpError(e) => anyhow!("{}", e.message),
+                    ServiceError::TransportClosed if conn.shared.oversize.swap(false, Ordering::SeqCst) => anyhow!("the server's answer is over {} MB", MAX_MESSAGE / 1024 / 1024),
+                    ServiceError::ResponseTooLarge { .. } => anyhow!("the server's answer is over {} MB", MAX_MESSAGE / 1024 / 1024),
                     e if e.is_authorization_required() => anyhow!("the server needs sign-in: {}", auth::login_hint(&self.cfg.name)),
                     e => anyhow!("{e}"),
                 })
