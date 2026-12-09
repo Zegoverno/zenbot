@@ -8,7 +8,7 @@ description: Browse the web together with the owner in the VM browser (the Brows
 The Browser tab in zen web shows one Chromium page that runs on this machine. The `browser` MCP
 server (`browser_*` tools: Playwright's MCP attached by `--cdp-endpoint` to that Chromium) drives
 the same page, so what you open, click and type, the owner sees live, and what they open is what
-you read. There is **one tab**: a page you open (or a popup) takes the view and closes the others.
+you read. There is **one tab**: a page you open (or a popup) takes the view. Sign-in popups keep their opener. Unhandled dialogs time out to a default answer.
 
 > Installed by hand: copy this folder to `~/.zenbot/global/skills/web/cobrowse/SKILL.md` (or let
 > `save_skill` do it) and add the `browser` entry from `web/README.md` to `~/.zenbot/mcp.json`.
@@ -26,13 +26,14 @@ you read. There is **one tab**: a page you open (or a popup) takes the view and 
    say what you are about to do and wait for a yes in the chat. This is a rule you keep: no
    mechanism enforces it. When unsure whether a site is signed in, treat it as signed in.
 4. **Never copy secrets.** Don't read out, type elsewhere or save cookies, tokens, passwords, 2FA
-   codes or page content that looks like them; never read `~/.zenbot/browser/profile`. Don't sign in
+   codes or page content that looks like them. Never open `file:`, `chrome:`, `devtools:` or
+   zenbot’s own web, kernel or DevTools endpoints through browser tools; never read `~/.zenbot/browser/profile`. Don't sign in
    for the owner: if a page needs a login, tell them and let them do it in the tab.
 5. **Stay on the task.** Open only what the job needs. Don't download files, don't install
    extensions, don't leave the owner's tab on something unrelated when you finish (go back, or
    say where you left it).
 6. **Previewing our own apps:** open `http://localhost:<port>` (the browser runs on this machine,
-   so localhost is the dev server); use the `Preview` tab's proxy only in the owner's own browser.
+   so localhost is the dev server); use Browser → Local servers for the direct preview, or Web to share the page with the agent.
 
 ## Notes and summaries
 
