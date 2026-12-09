@@ -4,9 +4,8 @@
 //
 // - `/browser/ws` (a WebSocket, `websocket.ts`): attaches over the DevTools protocol (Node's own
 //   WebSocket, as shot.ts does) to the one page the view shows, starts `Page.startScreencast` and
-//   sends each JPEG as a binary message (4-byte header length, JSON header, JPEG). A frame goes to
-//   a client again only after it acknowledged the last one (and Chromium is acknowledged when the
-//   clients that got the frame have, or after a short wait), so a slow phone never queues frames.
+//   sends each JPEG as a binary message (4-byte header length, JSON header, JPEG). Chromium is acknowledged locally; each
+//   viewer has a bounded window of unacknowledged frames and resumes with only the newest frame.
 //   The viewport follows the panel (`Emulation.setDeviceMetricsOverride`, the size and pixel ratio
 //   of the client that spoke last; headless Chromium's screencast still sends CSS pixels, so a
 //   high-density screen gets a 1x picture). State (url, title, loading, back/forward) is sent as it changes.
@@ -258,11 +257,13 @@ class Cdp {
 // ---- the shared view ----
 
 type View = { w: number; h: number; dpr: number };
-type Client = { conn: Conn; view: View | null; inflight: boolean; sent: number; pointing?: boolean };
+type Client = { conn: Conn; view: View | null; inflight: Map<number, number>; sent: number; pointing?: boolean };
 type State = { url: string; title: string; loading: boolean; back: boolean; forward: boolean };
 type Page = { id: string; url: string; title: string; opener?: string };
 
-const ACK_WAIT = 400;
+// Pipeline small frames across the network RTT, but do not build a video queue on slow links.
+const FRAME_WINDOW = 4;
+const WINDOW_BYTES = 256 * 1024;
 type Frame = { seq: number; message: Buffer; epoch: number; sid: string; w: number; h: number; top: number; scale: number; sx: number; sy: number };
 // Run in a separate world: a site cannot replace the DOM methods, and no page-supplied code runs.
 const POINT_DETAILS = `function () {
@@ -296,7 +297,6 @@ class Hub {
   private seq = 0;
   private last: Frame | null = null;
   private pointEpoch = 0;
-  private acks = new Map<number, { frame: number; left: Set<Client>; timer: ReturnType<typeof setTimeout> }>();
   private stateTimer: ReturnType<typeof setTimeout> | undefined;
   private titles: ReturnType<typeof setInterval> | undefined;
   private applied = '';
@@ -309,7 +309,7 @@ class Hub {
   }
 
   join(conn: Conn) {
-    const c: Client = { conn, view: null, inflight: false, sent: 0 };
+    const c: Client = { conn, view: null, inflight: new Map(), sent: 0 };
     clearTimeout(this.idle);
     this.clients.add(c);
     conn.onmessage = (data) => {
@@ -320,10 +320,6 @@ class Hub {
     };
     conn.onclose = () => {
       this.clients.delete(c);
-      for (const [n, a] of [...this.acks]) {
-        a.left.delete(c);
-        if (!a.left.size) this.finish(n);
-      }
       if (!this.clients.size) this.idle = setTimeout(() => this.disconnect(), 10_000);
       else void this.applyView();
     };
@@ -422,8 +418,7 @@ class Hub {
     this.session = null;
     this.applied = '';
     this.ready = false;
-    for (const a of this.acks.values()) clearTimeout(a.timer);
-    this.acks.clear();
+    for (const c of this.clients) c.inflight.clear();
   }
 
   private disconnect() {
@@ -571,41 +566,22 @@ class Hub {
     len.writeUInt32BE(header.length);
     const message = Buffer.concat([len, header, Buffer.from(p.data, 'base64')]);
     this.last = { seq: n, message, epoch: this.pointEpoch, sid: sid!, w: m.deviceWidth, h: m.deviceHeight, top: m.offsetTop, scale: m.pageScaleFactor, sx: m.scrollOffsetX, sy: m.scrollOffsetY };
-    const left = new Set<Client>();
-    for (const c of this.clients) {
-      if (c.inflight) continue; // still drawing the last one: it gets this one (the newest) when it acks
-      this.push(c);
-      left.add(c);
-    }
-    if (!left.size) return void this.ackCdp(p.sessionId);
-    const entry = { frame: p.sessionId as number, left, timer: setTimeout(() => this.finish(n), ACK_WAIT) };
-    this.acks.set(n, entry);
+    // Capture is local. One slow panel must not stall Chromium or another viewer.
+    void this.cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }, sid).catch(() => {});
+    for (const c of this.clients) this.push(c);
   }
 
   private push(c: Client) {
-    if (!this.last) return;
-    c.inflight = true;
-    c.sent = this.last.seq;
-    c.conn.send(this.last.message);
+    const f = this.last;
+    if (!f || f.seq <= c.sent || c.inflight.size >= FRAME_WINDOW) return;
+    if (c.inflight.size && [...c.inflight.values()].reduce((a, b) => a + b, f.message.length) > WINDOW_BYTES) return;
+    c.sent = f.seq;
+    c.inflight.set(f.seq, f.message.length);
+    c.conn.send(f.message);
   }
 
-  private ackCdp(frame: number) {
-    if (this.cdp && this.session) this.cdp.send('Page.screencastFrameAck', { sessionId: frame }, this.session).catch(() => {});
-  }
-  private finish(n: number) {
-    const a = this.acks.get(n);
-    if (!a) return;
-    clearTimeout(a.timer);
-    this.acks.delete(n);
-    this.ackCdp(a.frame);
-  }
   private acked(c: Client, n: number) {
-    c.inflight = false;
-    for (const [seq, a] of [...this.acks]) {
-      if (seq <= n) a.left.delete(c);
-      if (!a.left.size) this.finish(seq);
-    }
-    if (this.last && c.sent < this.last.seq) this.push(c);
+    if (c.inflight.delete(n)) this.push(c); // resume at the newest frame, never replay a backlog
   }
 
   // -- messages from a panel --

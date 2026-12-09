@@ -181,8 +181,8 @@
     try {
       const bitmap = await createImageBitmap(new Blob([jpeg as BlobPart], { type: 'image/jpeg' }));
       if (canvas && ws === sock && n >= drawn) {
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
+        if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
+        if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
         canvas.getContext('2d')?.drawImage(bitmap, 0, 0);
         frameSize = { w, h };
         canvas.dataset.frames = String(n);
