@@ -6,9 +6,8 @@
 //   WebSocket, as shot.ts does) to the one page the view shows, starts `Page.startScreencast` and
 //   sends each JPEG as a binary message (4-byte header length, JSON header, JPEG). Chromium is acknowledged locally; each
 //   viewer has a bounded window of unacknowledged frames and resumes with only the newest frame.
-//   The viewport follows the panel (`Emulation.setDeviceMetricsOverride`, the size and pixel ratio
-//   of the client that spoke last; headless Chromium's screencast still sends CSS pixels, so a
-//   high-density screen gets a 1x picture). State (url, title, loading, back/forward) is sent as it changes.
+//   The viewport follows the panel (`Emulation.setDeviceMetricsOverride`, the CSS size of the last active panel; the fast motion
+//   stream is refined with a device-resolution viewport capture when the page settles). State (url, title, loading, back/forward) is sent as it changes.
 // - One tab: the view shows one page. A new page (a popup, `target=_blank`, the agent opening one)
 //   takes the view and the other pages are closed; with none left, a blank one opens. A popup that
 //   can reach its opener (`window.open`: the sign-in windows of Google, GitHub…, which post back to
@@ -298,6 +297,8 @@ class Hub {
   private seq = 0;
   private last: Frame | null = null;
   private pointEpoch = 0;
+  private motion?: { data: string; meta: string; epoch: number; sid: string };
+  private settleTimer?: ReturnType<typeof setTimeout>;
   private stateTimer: ReturnType<typeof setTimeout> | undefined;
   private titles: ReturnType<typeof setInterval> | undefined;
   private applied = '';
@@ -556,24 +557,52 @@ class Hub {
     this.applied = key;
     this.pointEpoch++;
     try {
-      await cdp.send('Emulation.setDeviceMetricsOverride', { width: v.w, height: v.h, deviceScaleFactor: v.dpr, mobile: false }, sid);
+      const density = Math.min(v.dpr, Math.sqrt(1920 * 1080 / (v.w * v.h)));
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: v.w, height: v.h, deviceScaleFactor: Math.max(1, density), mobile: false }, sid);
       await cdp.send('Page.stopScreencast', {}, sid).catch(() => {});
-      await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: Math.min(4000, Math.round(v.w * v.dpr)), maxHeight: Math.min(4000, Math.round(v.h * v.dpr)), everyNthFrame: 1 }, sid);
+      // Keep the CSS viewport unchanged; limit encoded pixels rather than enlarging low-res frames.
+      const scale = Math.min(v.dpr, 2, Math.sqrt(1920 * 1080 / (v.w * v.h)));
+      await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: Math.round(v.w * scale), maxHeight: Math.round(v.h * scale), everyNthFrame: 1 }, sid);
     } catch {}
   }
 
   private onFrame(p: any, sid?: string) {
     if (sid !== this.session || !this.cdp) return;
-    const n = ++this.seq;
+    void this.cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }, sid).catch(() => {});
     const m = p.metadata ?? {};
+    // A screenshot or compositor heartbeat can produce the same motion frame again.
+    // Keep the sharper picture rather than replacing it with identical low-res pixels.
+    const meta = JSON.stringify([m.deviceWidth, m.deviceHeight, m.offsetTop, m.pageScaleFactor, m.scrollOffsetX, m.scrollOffsetY]);
+    if (this.last && this.motion?.sid === sid && this.motion?.epoch === this.pointEpoch && this.motion.meta === meta && this.motion.data === p.data) return;
+    this.motion = { data: p.data, meta, epoch: this.pointEpoch, sid: sid! };
+    const n = ++this.seq;
     const header = Buffer.from(JSON.stringify({ n, w: m.deviceWidth, h: m.deviceHeight, top: m.offsetTop, sx: m.scrollOffsetX, sy: m.scrollOffsetY }));
     const len = Buffer.alloc(4);
     len.writeUInt32BE(header.length);
     const message = Buffer.concat([len, header, Buffer.from(p.data, 'base64')]);
     this.last = { seq: n, message, epoch: this.pointEpoch, sid: sid!, w: m.deviceWidth, h: m.deviceHeight, top: m.offsetTop, scale: m.pageScaleFactor, sx: m.scrollOffsetX, sy: m.scrollOffsetY };
-    // Capture is local. One slow panel must not stall Chromium or another viewer.
-    void this.cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }, sid).catch(() => {});
     for (const c of this.clients) this.push(c);
+    clearTimeout(this.settleTimer);
+    const f = this.last;
+    if (f.w * f.h <= 1920 * 1080 && f.scale === 1 && f.top === 0) {
+      this.settleTimer = setTimeout(() => void this.refine(f), 220);
+    }
+  }
+
+  /** Send one detailed viewport, never queue expensive captures during motion. */
+  private async refine(f: Frame) {
+    const current = () => this.clients.size && this.last === f && this.session === f.sid && this.pointEpoch === f.epoch;
+    if (!current() || !this.cdp) return;
+    try {
+      const { data } = await this.cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 94, captureBeyondViewport: false }, f.sid);
+      if (!current() || typeof data !== 'string' || data.length > 2_000_000) return;
+      const n = ++this.seq;
+      const head = Buffer.from(JSON.stringify({ n, w: f.w, h: f.h }));
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(head.length);
+      this.last = { ...f, seq: n, message: Buffer.concat([len, head, Buffer.from(data, 'base64')]) };
+      for (const c of this.clients) this.push(c);
+    } catch {} // The normal stream stays usable if Chrome is busy or the tab changed.
   }
 
   private push(c: Client) {

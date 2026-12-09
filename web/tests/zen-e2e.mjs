@@ -486,7 +486,7 @@ const vmBrowser = spawn(process.execPath, ['server/browser-launch.ts'], {
 process.on('exit', () => vmBrowser.kill());
 const reported = {};
 const TEST_PAGE = `<!doctype html><title>zen test page</title><body style="margin:0;height:3000px;font:16px sans-serif">
-<div id="btn" style="position:absolute;left:20px;top:20px;width:200px;height:100px;background:rgb(255,0,0)" onclick="this.style.background='rgb(0,0,255)';document.title='clicked'"></div>
+<div id="btn" style="position:absolute;left:20px;top:20px;width:200px;height:100px;background:rgb(255,0,0)" onclick="this.style.background=this.style.background==='rgb(0, 0, 255)'?'rgb(255,0,0)':'rgb(0,0,255)';document.title='clicked'"></div>
 <input id="in" style="position:absolute;left:20px;top:150px;width:300px;height:40px;font-size:18px">
 <a href="/second" style="position:absolute;left:20px;top:220px;font-size:20px">second page</a>
 <a href="/popup" target="_blank" style="position:absolute;left:20px;top:260px;font-size:20px">popup</a>
@@ -2007,10 +2007,10 @@ try {
       await untilAsync(async () => (await paddr.inputValue()) === pageUrl, 'the phone navigates');
       await untilAsync(async () => (await pixelOf(pcanvas, 70, 70)) === 'red', 'the phone shows the page');
       // The page is sized to the phone's panel (the first frames may still be the desktop's size).
-      await untilAsync(async () => (await pcanvas.evaluate((c) => c.width <= 390)), 'the frame fits the phone');
+      await untilAsync(async () => (await pcanvas.evaluate((c) => parseFloat(c.style.width) <= 390 && c.width === 2 * parseFloat(c.style.width))), 'the frame fits the phone');
       const pb = await pcanvas.boundingBox();
       const cw = await pcanvas.evaluate((c) => [c.width, c.height, c.style.width]);
-      assert.ok(pb.width <= 390 && cw[0] === Math.round(pb.width) && cw[1] > 300, `a phone-wide frame, as tall as the panel (got ${cw})`);
+      assert.ok(pb.width <= 390 && cw[0] === 2 * Math.round(pb.width) && cw[1] > 300, `a phone-wide frame, as tall as the panel (got ${cw})`);
       await ph.getByRole('button', { name: 'Discuss page', exact: true }).tap();
       await ph.getByText('Page attached. Go back to the chat to write your comment.').waitFor();
       await ph.getByRole('button', { name: 'Point', exact: true }).tap();

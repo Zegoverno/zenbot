@@ -210,3 +210,5 @@ server's user on ports 3000–9999); system services (cgroup `/system.slice/`), 
 the web server's own unit are never listed, and a port that isn't listed is a 404.
 
 For the shared browser only, set `ZEN_BROWSER_EXECUTABLE=/absolute/path/to/chrome` in `~/.config/zen-web.env` to use an independently updated stable Chrome binary. Restart the browser unit after changing this setting. Without it the launcher uses the existing Chromium discovery path.
+
+Web streams lightweight JPEG frames during motion. After 220 ms without a frame, it requests a higher-quality capture of the same viewport, at up to 2× density within a 1920×1080 pixel budget.
