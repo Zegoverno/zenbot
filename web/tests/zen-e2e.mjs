@@ -631,12 +631,12 @@ try {
   assert.equal(await page.locator('.qc.open').count(), 1, 'the ring opens');
   assert.ok((await page.locator('.qc .qa').count()) >= 4, 'the ring has its actions');
   await page.getByRole('button', { name: 'Theme' }).click();
-  assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+  await untilAsync(async () => (await page.locator('html').getAttribute('data-theme')) === 'dark', 'theme becomes dark');
   await page.reload();
-  assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+  await untilAsync(async () => (await page.locator('html').getAttribute('data-theme')) === 'dark', 'theme becomes dark');
   await page.getByRole('button', { name: 'Quick actions' }).click();
   await page.getByRole('button', { name: 'Theme' }).click();
-  assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+  await untilAsync(async () => (await page.locator('html').getAttribute('data-theme')) === 'light', 'theme becomes light');
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await page.getByRole('tab', { name: 'Routines' }).isVisible());
   await page.goto(`${base}/?s=s1`);
