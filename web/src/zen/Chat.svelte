@@ -1124,6 +1124,7 @@
     { id: 'chat-effort', title: 'Effort', icon: 'effort', ring: 2, enabled: () => !ro, run: () => { effortPicker(); ta?.focus(); } },
     { id: 'chat-details', title: 'Details', icon: 'more', ring: 3, enabled: () => !!sid, run: () => (details = !details) },
     { id: 'chat-preview', title: 'Preview', icon: 'preview', ring: 4, run: () => openTab('preview') },
+    { id: 'chat-browser', title: 'Browser', icon: 'browser', run: () => openTab('browser') },
     { id: 'chat-stop', title: 'Stop', icon: 'stop', ring: 5, enabled: () => busy && !ro, run: abort },
     { id: 'chat-down', title: 'Next step', icon: 'down', key: 'j', quiet: true, enabled: idle, run: () => void moveCursor(STEPS, 1) },
     { id: 'chat-up', title: 'Previous step', icon: 'up', key: 'k', quiet: true, enabled: idle, run: () => void moveCursor(STEPS, -1) },
@@ -1437,6 +1438,7 @@
     {#if ro}<span class="tag ro">read-only</span>{/if}
     <span class="sp"></span>
     {#if app.narrow}<button class="icon" aria-label="Preview" title="Preview" onclick={() => { app.screen = 'view'; app.view = 'preview'; }}>▣</button>{/if}
+    {#if app.narrow}<button class="icon" aria-label="Browser" title="Browser" onclick={() => { app.screen = 'view'; app.view = 'browser'; }}>◍</button>{/if}
     {#if sid}
       <div class="menu-wrap">
         <button class="icon" title="Details" aria-label="Details" aria-expanded={details} onclick={() => (details = !details)}>⋯</button>

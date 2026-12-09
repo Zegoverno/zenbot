@@ -28,6 +28,7 @@
   import Routines from './views/Routines.svelte';
   import Home from './views/Home.svelte';
   import Preview from './views/Preview.svelte';
+  import Browser from './views/Browser.svelte';
   import Chat from './Chat.svelte';
   import PluginFrame from './PluginFrame.svelte';
   import { hand as handToAgent, type T as TaskT } from './views/taskstore.svelte.ts';
@@ -107,7 +108,7 @@
     { key: 'home', label: 'Home', icon: 'home' },
     ...TABS.map((t) => ({ ...t, icon: t.key })),
     ...pluginViews().map((v) => ({ key: v.key, label: v.title, icon: 'plugin' })),
-    ...(app.session ? [{ key: 'preview', label: 'Preview', icon: 'preview' }] : []),
+    ...(app.session ? [{ key: 'preview', label: 'Preview', icon: 'preview' }, { key: 'browser', label: 'Browser', icon: 'browser' }] : []),
     ...(app.screen === 'chat' && !app.narrow && panel.current ? [{ key: 'panel', label: panel.current.title, icon: 'plugin' }] : []),
   ]);
 
@@ -231,7 +232,7 @@
     if (!v) return null;
     if (v === 'files') return filesPanel.kind;
     if (v === 'panel' || v.startsWith('plugin:')) return 'plugin';
-    return (['sessions', 'subagent', 'tasks', 'routines', 'agents', 'games', 'preview', 'settings'] as string[]).includes(v) ? (v as PanelKind) : 'plugin';
+    return (['sessions', 'subagent', 'tasks', 'routines', 'agents', 'games', 'preview', 'browser', 'settings'] as string[]).includes(v) ? (v as PanelKind) : 'plugin';
   });
   const kinds = $derived.by((): PanelKind[] => {
     if (app.screen === 'home') return ['home'];
@@ -581,6 +582,9 @@
       {:else if app.view === 'preview'}
         <header class="vh"><h2>Preview</h2><span class="sp"></span>{@render vclose()}</header>
         <div class="frame"><Preview /></div>
+      {:else if app.view === 'browser'}
+        <header class="vh"><h2>Browser</h2><span class="sp"></span>{@render vclose()}</header>
+        <div class="frame"><Browser /></div>
       {:else if app.view === 'panel' && panel.current}
         <header class="vh"><h2>{panel.current.title}</h2><span class="sp"></span>{@render vclose()}</header>
         <div class="frame">{#key panel.current.n}<PluginFrame plugin={panel.current.plugin} ui={panel.current.ui} pane={app.screen === 'chat' ? 'side' : 'home'} slot="view" title={panel.current.title} input={panel.current.input} result={panel.current.result} />{/key}</div>
@@ -743,6 +747,7 @@
   /* the focused panel: a thin accent outline; a list's cursor row; the go-to's hint */
   .pane.focused { border-color: color-mix(in srgb, var(--accent) 70%, var(--faint)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent), 0 1px 2px var(--shadow); }
   .pane { outline: none; }
+  .pane[hidden] { display: none; }
   :global([data-cur]) { background: color-mix(in srgb, var(--accent) 14%, var(--paper)) !important; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 60%, transparent); }
   .gohint { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 30; display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; padding: 9px 16px; border-radius: 12px; background: var(--ink); color: var(--paper); font-size: 13px; max-width: calc(100vw - 32px); box-shadow: 0 10px 30px var(--shadow); }
   .gohint kbd { border-color: color-mix(in srgb, var(--paper) 40%, transparent); color: var(--paper); }

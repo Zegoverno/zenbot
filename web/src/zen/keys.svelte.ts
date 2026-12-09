@@ -27,7 +27,7 @@ import { chordOf, validKey, RESERVED, FIXED, type KeyLike } from './keys.ts';
 
 export type PanelKind =
   | 'home' | 'sessions' | 'chat' | 'subagent' | 'files-tree' | 'files-reader' | 'files-writer' | 'tasks'
-  | 'routines' | 'agents' | 'games' | 'preview' | 'settings' | 'plugin';
+  | 'routines' | 'agents' | 'games' | 'preview' | 'browser' | 'settings' | 'plugin';
 export type Scope = 'global' | PanelKind;
 
 export type Cmd = {
@@ -225,7 +225,7 @@ export function toggleSide() {
 
 export const GOTO: Record<string, [string, string]> = {
   h: ['home', 'Home'], s: ['sessions', 'Sessions'], f: ['files', 'Files'], t: ['tasks', 'Tasks'],
-  r: ['routines', 'Routines'], a: ['agents', 'Agents'], m: ['games', 'Games'], p: ['preview', 'Preview'],
+  r: ['routines', 'Routines'], a: ['agents', 'Agents'], m: ['games', 'Games'], p: ['preview', 'Preview'], b: ['browser', 'Browser'],
 };
 let gotoTimer: ReturnType<typeof setTimeout> | undefined;
 function armGoto() {
@@ -236,8 +236,8 @@ function armGoto() {
 function goTo(letter: string): boolean {
   const g = GOTO[letter];
   if (!g) return false;
-  // Preview belongs to a chat; without one there is nothing to show.
-  if (g[0] === 'preview' && !app.session) { notice('Preview needs an open chat'); return true; }
+  // Preview and Browser belong to a chat; without one there is nothing to show.
+  if ((g[0] === 'preview' || g[0] === 'browser') && !app.session) { notice(`${g[1]} needs an open chat`); return true; }
   if (g[0] === 'home') pickTab('home'); else openTab(g[0]);
   return true;
 }

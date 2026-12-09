@@ -475,8 +475,32 @@ kernel.on('upgrade', (req, socket) => {
 });
 kernel.listen(KERNEL, '127.0.0.1');
 
+// The VM browser (the Browser tab's Chromium), started by the real launcher on its own port and a
+// scratch profile, and a page of ours for it to show.
+const BR_CDP = Number(process.env.ZEN_E2E_BROWSER_PORT ?? 4430);
+const BR_PAGE = BR_CDP + 1;
+const vmBrowser = spawn(process.execPath, ['server/browser-launch.ts'], {
+  env: { ...process.env, ZEN_BROWSER_PORT: String(BR_CDP), ZEN_BROWSER_DIR: path.join(HOME, '.zenbot/browser'), ZEN_WEB_CHROMIUM: chromium.executablePath(), ...(process.getuid?.() === 0 ? { ZEN_BROWSER_NO_SANDBOX: '1' } : {}) },
+  stdio: 'ignore',
+});
+process.on('exit', () => vmBrowser.kill());
+const reported = {};
+const TEST_PAGE = `<!doctype html><title>zen test page</title><body style="margin:0;height:3000px;font:16px sans-serif">
+<div id="btn" style="position:absolute;left:20px;top:20px;width:200px;height:100px;background:rgb(255,0,0)" onclick="this.style.background='rgb(0,0,255)';document.title='clicked'"></div>
+<input id="in" style="position:absolute;left:20px;top:150px;width:300px;height:40px;font-size:18px">
+<a href="/second" style="position:absolute;left:20px;top:220px;font-size:20px">second page</a>
+<a href="/popup" target="_blank" style="position:absolute;left:20px;top:260px;font-size:20px">popup</a>
+<script>document.getElementById('in').oninput = (e) => fetch('/report?typed=' + encodeURIComponent(e.target.value));
+addEventListener('scroll', () => fetch('/report?scroll=' + Math.round(scrollY)));</script>`;
+const testPage = createServer((req, res) => {
+  const u = new URL(req.url, 'http://x');
+  if (u.pathname === '/report') { for (const [k, v] of u.searchParams) reported[k] = v; return res.end('ok'); }
+  res.writeHead(200, { 'content-type': 'text/html' });
+  res.end(u.pathname === '/second' ? '<!doctype html><title>second</title><h1>second page</h1>' : u.pathname === '/popup' ? '<!doctype html><title>popup page</title><h1>popup</h1>' : TEST_PAGE);
+}).listen(BR_PAGE, '127.0.0.1');
+
 const server = spawn(process.execPath, ['server/main.ts', '--dev'], {
-  env: { ...process.env, ZEN_WEB_HOME: HOME, ZEN_WEB_ROOT: VAULT, ZEN_WEB_PORT: String(PORT), ZEN_WEB_AUTH: 'off', ZEN_WEB_PREVIEW_SYSTEM: '1', ZEN_URL: `http://127.0.0.1:${KERNEL}`, ZEN_TOKEN_FILE: path.join(HOME, '.zenbot/token'), ZEN_BIN },
+  env: { ...process.env, ZEN_WEB_HOME: HOME, ZEN_WEB_ROOT: VAULT, ZEN_WEB_PORT: String(PORT), ZEN_WEB_AUTH: 'off', ZEN_WEB_PREVIEW_SYSTEM: '1', ZEN_BROWSER_PORT: String(BR_CDP), ZEN_URL: `http://127.0.0.1:${KERNEL}`, ZEN_TOKEN_FILE: path.join(HOME, '.zenbot/token'), ZEN_BIN },
   stdio: ['ignore', 'pipe', 'inherit'],
 });
 await new Promise((ok, fail) => {
@@ -1735,6 +1759,159 @@ try {
     devApp.close();
   }
 
+  // Browser: the VM browser's page streamed into the panel (server/browser.ts), the owner's
+  // mouse, keys, paste, wheel and touch sent back, the address bar, one tab, and the lists.
+  {
+    const addr = page.getByLabel('browser address');
+    const openTab = async () => { if (!(await addr.isVisible())) await page.getByRole('tab', { name: 'Browser', exact: true }).click(); };
+    await openTab();
+    const canvas = page.locator('.pane.view canvas.br-canvas');
+    const frames = async () => Number((await canvas.getAttribute('data-frames')) ?? 0);
+    await untilAsync(async () => (await frames()) >= 1 && (await page.locator('.br-status').count()) === 0, 'the Browser tab streams a first frame');
+    const pixelOf = (c, x, y) => c.evaluate((el, [x, y]) => {
+      const d = el.getContext('2d').getImageData((x * el.width) / parseFloat(el.style.width), (y * el.height) / parseFloat(el.style.height), 1, 1).data;
+      const [r, g, b] = d; // JPEG: near, not exact
+      return r > 200 && g < 60 && b < 60 ? 'red' : b > 200 && r < 60 && g < 60 ? 'blue' : `${r},${g},${b}`;
+    }, [x, y]);
+    const pixel = (x, y) => pixelOf(canvas, x, y);
+    const lists = () => JSON.parse(readFileSync(path.join(HOME, '.zenbot/browser/lists.json'), 'utf8'));
+    const pageUrl = `http://127.0.0.1:${BR_PAGE}/`;
+    // The address bar: a bare host:port opens as a web address, and the page streams.
+    await addr.fill(`127.0.0.1:${BR_PAGE}`);
+    await addr.press('Enter');
+    await untilAsync(async () => (await addr.inputValue()) === pageUrl, 'the address bar follows the page');
+    await untilAsync(async () => (await pixel(70, 70)) === 'red', 'the streamed frame shows the test page (a red box)');
+    // Other schemes never open: the page stays.
+    await addr.fill('file:///etc/passwd');
+    await addr.press('Enter');
+    await page.waitForTimeout(400);
+    assert.equal(await addr.inputValue(), pageUrl, 'file: is refused');
+    // A click on the canvas reaches the page: the box turns blue and the title changes.
+    const at = async (x, y) => { const b = await canvas.boundingBox(); return [b.x + x, b.y + y]; };
+    await page.mouse.click(...(await at(70, 70)));
+    await untilAsync(async () => (await pixel(70, 70)) === 'blue', 'a click reaches the page');
+    await untilAsync(async () => (await addr.getAttribute('title')) === 'clicked', 'the title follows');
+    // Typing, Backspace and a paste reach the focused field.
+    await page.mouse.click(...(await at(100, 170)));
+    await page.keyboard.type('hello zen');
+    await untilAsync(async () => reported.typed === 'hello zen', `typing reaches the page (got ${reported.typed})`);
+    await page.keyboard.press('Backspace');
+    await untilAsync(async () => reported.typed === 'hello ze', 'Backspace reaches the page');
+    await page.locator('.br-sink').evaluate((el) => {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', 'n pasted');
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await untilAsync(async () => reported.typed === 'hello zen pasted', `a paste reaches the page (got ${reported.typed})`);
+    // The wheel scrolls it.
+    await page.mouse.move(...(await at(400, 400)));
+    await page.mouse.wheel(0, 300);
+    await untilAsync(async () => Number(reported.scroll) >= 200, `the wheel scrolls the page (got ${reported.scroll})`);
+    await page.mouse.wheel(0, -1000);
+    await untilAsync(async () => reported.scroll === '0', 'and back to the top');
+    // Back and forward follow a link.
+    const back = page.getByRole('button', { name: 'Browser back' });
+    const forward = page.getByRole('button', { name: 'Browser forward' });
+    await page.mouse.click(...(await at(50, 232)));
+    await untilAsync(async () => (await addr.inputValue()) === `${pageUrl}second`, 'a link opens the next page');
+    await untilAsync(async () => back.isEnabled(), 'back is enabled');
+    await back.click();
+    await untilAsync(async () => (await addr.inputValue()) === pageUrl, 'back returns');
+    await untilAsync(async () => forward.isEnabled(), 'forward is enabled');
+    await forward.click();
+    await untilAsync(async () => (await addr.inputValue()) === `${pageUrl}second`, 'forward goes on');
+    await back.click();
+    await untilAsync(async () => (await addr.inputValue()) === pageUrl, 'and back again');
+    // Favorites and To read: add, persist to lists.json, show in the lists, remove.
+    const star = page.getByRole('button', { name: 'favorite', exact: true });
+    const read = page.getByRole('button', { name: /To read$/ });
+    await star.click();
+    await untilAsync(async () => lists().favorites.length === 1, 'a favorite is written');
+    assert.equal(lists().favorites[0].url, pageUrl);
+    assert.equal(lists().favorites[0].title, 'clicked', 'with the page title');
+    await untilAsync(async () => (await star.getAttribute('aria-pressed')) === 'true', 'the star shows it');
+    await read.click();
+    await untilAsync(async () => lists().toread.length === 1, 'a to-read item is written');
+    await untilAsync(async () => (await read.innerText()) === '✓ To read', 'the button shows it');
+    await page.getByRole('button', { name: 'lists', exact: true }).click();
+    const drop = page.getByRole('region', { name: 'favorites and to read' });
+    assert.equal(await drop.getByRole('list', { name: 'Favorites' }).getByRole('listitem').count(), 1);
+    assert.equal(await drop.getByRole('list', { name: 'To read' }).getByRole('listitem').count(), 1);
+    // It survives a reload (the lists are on the server).
+    await page.reload();
+    await openTab();
+    await addr.waitFor();
+    await untilAsync(async () => (await star.getAttribute('aria-pressed')) === 'true', 'the star is on after a reload');
+    await page.getByRole('button', { name: 'lists', exact: true }).click();
+    await page.getByRole('list', { name: 'To read' }).getByRole('button', { name: /^remove/ }).click();
+    await untilAsync(async () => lists().toread.length === 0, 'a read item is removed');
+    assert.equal(lists().favorites.length, 1, 'the favorite stays');
+    await page.getByRole('list', { name: 'Favorites' }).getByRole('button', { name: /^remove/ }).click();
+    await untilAsync(async () => lists().favorites.length === 0, 'a favorite is removed');
+    await page.keyboard.press('Escape');
+    // The routes: writes need the header, only web addresses go in.
+    const post = (body, headers = { 'x-zen-web': '1' }) => fetch(`${base}/api/browser/lists`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    assert.equal((await post({ list: 'toread', action: 'add', url: pageUrl }, {})).status, 403, 'writes need X-Zen-Web');
+    assert.equal((await post({ list: 'toread', action: 'add', url: 'javascript:alert(1)' })).status, 400, 'only web addresses');
+    assert.equal((await post({ list: 'bad', action: 'add', url: pageUrl })).status, 400);
+    // One tab: a page opened by target=_blank takes the view, and the old one is closed.
+    await page.mouse.click(...(await at(50, 272)));
+    await untilAsync(async () => (await addr.inputValue()) === `${pageUrl}popup`, 'a popup takes the view');
+    await untilAsync(async () => (await (await fetch(`http://127.0.0.1:${BR_CDP}/json/list`)).json()).filter((t) => t.type === 'page').length === 1, 'the other pages are closed');
+    // The socket needs the page's own Origin, and DevTools stays out of Preview.
+    const upgrade = (headers) => new Promise((ok) => {
+      const r = http.request({ host: '127.0.0.1', port: PORT, path: '/browser/ws', headers: { Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Version': '13', ...headers } });
+      r.on('upgrade', (_res, s) => (s.destroy(), ok(101)));
+      r.on('response', (res) => ok(res.statusCode));
+      r.on('error', () => ok(0));
+      r.end();
+    });
+    assert.equal(await upgrade({ origin: base }), 101, 'the page itself connects');
+    assert.equal(await upgrade({ origin: 'http://evil.example' }), 403, "another site's page can't");
+    assert.equal(await upgrade({}), 403, 'and neither can something with no Origin');
+    assert.equal((await fetch(`${base}/preview/${BR_CDP}/`)).status, 400, 'Preview never shows the DevTools port');
+    await page.goto(`${base}/?s=s1`);
+    await openTab();
+    await addr.fill(pageUrl);
+    await addr.press('Enter');
+    await untilAsync(async () => (await pixel(70, 70)) === 'red', 'the page again');
+    if (shots) await page.screenshot({ path: `${shotDir}/browser-1300.png` });
+
+    // A phone: the tab opens from the chat's header, a tap clicks, a drag scrolls.
+    await page.getByRole('tab', { name: 'Files', exact: true }).click();
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+    const ph = await ctx.newPage();
+    try {
+      ph.setDefaultTimeout(8000);
+      await ph.goto(`${base}/?s=s1`);
+      await ph.getByRole('button', { name: 'Browser', exact: true }).click();
+      const pcanvas = ph.locator('canvas.br-canvas');
+      await untilAsync(async () => Number((await pcanvas.getAttribute('data-frames')) ?? 0) >= 1, 'the phone streams too');
+      const paddr = ph.getByLabel('browser address');
+      await paddr.fill(`127.0.0.1:${BR_PAGE}`);
+      await paddr.press('Enter');
+      await untilAsync(async () => (await paddr.inputValue()) === pageUrl, 'the phone navigates');
+      await untilAsync(async () => (await pixelOf(pcanvas, 70, 70)) === 'red', 'the phone shows the page');
+      // The page is sized to the phone's panel (the first frames may still be the desktop's size).
+      await untilAsync(async () => (await pcanvas.evaluate((c) => c.width <= 390)), 'the frame fits the phone');
+      const pb = await pcanvas.boundingBox();
+      const cw = await pcanvas.evaluate((c) => [c.width, c.height, c.style.width]);
+      assert.ok(pb.width <= 390 && cw[0] === Math.round(pb.width) && cw[1] > 300, `a phone-wide frame, as tall as the panel (got ${cw})`);
+      await ph.touchscreen.tap(pb.x + 70, pb.y + 70);
+      await untilAsync(async () => (await pixelOf(pcanvas, 70, 70)) === 'blue', 'a tap clicks');
+      const cdp = await ctx.newCDPSession(ph);
+      const touchAt = (type, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: pb.x + 200, y: pb.y + y }] });
+      await touchAt('touchStart', 500);
+      for (let y = 460; y >= 200; y -= 40) await touchAt('touchMove', y);
+      await touchAt('touchEnd', 200);
+      await untilAsync(async () => Number(reported.scroll) >= 150, `a drag scrolls the page (got ${reported.scroll})`);
+      assert.equal(await ph.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'no sideways scroll at 390px');
+      if (shots) await ph.screenshot({ path: `${shotDir}/browser-390.png` });
+    } finally {
+      await ctx.close();
+    }
+  }
+
   // Settings › You edits USER.md through the kernel, in place; MEMORY.md is shown as read-only.
   await page.goto(`${base}/?view=settings`);
   await page.locator('.card', { hasText: 'USER.md' }).getByRole('button', { name: 'Edit', exact: true }).click();
@@ -1817,4 +1994,6 @@ try {
   await browser.close();
   server.kill();
   kernel.close();
+  vmBrowser.kill();
+  testPage.close();
 }

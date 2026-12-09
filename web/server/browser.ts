@@ -8,7 +8,8 @@
 //   a client again only after it acknowledged the last one (and Chromium is acknowledged when the
 //   clients that got the frame have, or after a short wait), so a slow phone never queues frames.
 //   The viewport follows the panel (`Emulation.setDeviceMetricsOverride`, the size and pixel ratio
-//   of the client that spoke last). State (url, title, loading, back/forward) is sent as it changes.
+//   of the client that spoke last; headless Chromium's screencast still sends CSS pixels, so a
+//   high-density screen gets a 1x picture). State (url, title, loading, back/forward) is sent as it changes.
 // - One tab: the view shows one page. A new page (a popup, `target=_blank`, the agent opening one)
 //   takes the view and the other pages are closed; with none left, a blank one opens.
 // - Input: mouse, wheel, keys (`keyParams`), pasted or typed text (`Input.insertText`), and the
@@ -274,6 +275,7 @@ class Hub {
   private last: { seq: number; message: Buffer } | null = null;
   private acks = new Map<number, { frame: number; left: Set<Client>; timer: ReturnType<typeof setTimeout> }>();
   private stateTimer: ReturnType<typeof setTimeout> | undefined;
+  private titles: ReturnType<typeof setInterval> | undefined;
   private applied = '';
   private ready = false;
   private shownStatus = '';
@@ -350,6 +352,16 @@ class Hub {
         if (sid === this.session) cdp.send('Page.handleJavaScriptDialog', { accept: p.type === 'alert' || p.type === 'beforeunload' }, sid).catch(() => {});
       });
       await cdp.send('Target.setDiscoverTargets', { discover: true });
+      // A page's title changes after it loads (a script, a single-page app) without Chromium telling
+      // the browser connection, so it is read now and then.
+      this.titles = setInterval(async () => {
+        const id = this.shown;
+        if (!id || !this.cdp) return;
+        try {
+          const { targetInfo } = await this.cdp.send('Target.getTargetInfo', { targetId: id });
+          if (id === this.shown) this.changed(targetInfo);
+        } catch {}
+      }, 1000);
       const { targetInfos } = await cdp.send('Target.getTargets');
       this.pages.clear();
       for (const t of targetInfos) if (isPage(t)) this.pages.set(t.targetId, page(t));
@@ -371,6 +383,7 @@ class Hub {
   }
 
   private reset() {
+    clearInterval(this.titles);
     this.cdp?.close();
     this.cdp = null;
     this.pages.clear();

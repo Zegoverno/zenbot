@@ -10,14 +10,14 @@
 
 import { files } from './api.ts';
 
-/** A tab key: a built-in view, Settings, the subagent panel, Preview, a plugin command's panel or a plugin view. */
-export type View = 'home' | 'sessions' | 'files' | 'tasks' | 'routines' | 'agents' | 'games' | 'settings' | 'subagent' | 'panel' | 'preview' | `plugin:${string}`;
+/** A tab key: a built-in view, Settings, the subagent panel, Preview, Browser, a plugin command's panel or a plugin view. */
+export type View = 'home' | 'sessions' | 'files' | 'tasks' | 'routines' | 'agents' | 'games' | 'settings' | 'subagent' | 'panel' | 'preview' | 'browser' | `plugin:${string}`;
 /** Kept for the plugin host's context: 'home' a view on its own, 'side' beside a chat. */
 export type Pane = 'home' | 'side';
 /** The built-in tabs, in order (Home first); plugin views come after them. */
 export const VIEWS: View[] = ['sessions', 'files', 'tasks', 'routines', 'agents', 'games'];
 const isView = (v: string | null): v is View =>
-  !!v && (VIEWS.includes(v as View) || ['settings', 'preview', 'panel', 'subagent'].includes(v) || /^plugin:[a-z0-9-]{2,40}\/[A-Za-z0-9._-]+$/.test(v));
+  !!v && (VIEWS.includes(v as View) || ['settings', 'preview', 'browser', 'panel', 'subagent'].includes(v) || /^plugin:[a-z0-9-]{2,40}\/[A-Za-z0-9._-]+$/.test(v));
 
 export type Reveal = { path: string; n: number; open?: boolean; edit?: boolean };
 
