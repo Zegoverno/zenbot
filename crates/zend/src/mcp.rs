@@ -1315,7 +1315,7 @@ mod tests {
         tokio::spawn(async move {
             if let Ok(running) = Fixture(legacy).serve(server_end).await { let _ = running.waiting().await; }
         });
-        server.open(client_end, None, None).await.unwrap()
+        server.open(client_end, None, None, Arc::new(Shared::default())).await.unwrap()
     }
 
     async fn echo(server: &Server, conn: &Arc<Conn>) -> String {
