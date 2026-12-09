@@ -1875,6 +1875,7 @@ try {
       return [...ctx.getImageData(10, 10, 1, 1).data];
     });
     assert.ok(r > 200 && g < 60 && b < 60, 'the crop shows the red element the owner saw');
+    await untilAsync(async () => (await addr.getAttribute('title')) === 'zen test page', 'the loaded title reaches the Web panel');
     await discuss.click();
     assert.equal(await pageChip.getAttribute('title'), `Title: zen test page\nURL: ${pageUrl}`);
     assert.equal(await webPoint.getAttribute('aria-pressed'), 'true', 'Discuss leaves Point armed');
