@@ -255,11 +255,28 @@ class Cdp {
 // ---- the shared view ----
 
 type View = { w: number; h: number; dpr: number };
-type Client = { conn: Conn; view: View | null; inflight: boolean; sent: number };
+type Client = { conn: Conn; view: View | null; inflight: boolean; sent: number; pointing?: boolean };
 type State = { url: string; title: string; loading: boolean; back: boolean; forward: boolean };
 type Page = { id: string; url: string; title: string; opener?: string };
 
 const ACK_WAIT = 400;
+type Frame = { seq: number; message: Buffer; epoch: number; sid: string; w: number; h: number; top: number; scale: number; sx: number; sy: number };
+// Run in a separate world: a site cannot replace the DOM methods, and no page-supplied code runs.
+const POINT_DETAILS = `function () {
+  if (!(this instanceof Element) || !this.isConnected || /^(HTML|BODY|IFRAME|FRAME|OBJECT|EMBED|SCRIPT|STYLE)$/.test(this.tagName)) return null;
+  const {x, y, width: w, height: h} = this.getBoundingClientRect();
+  const tag = this.localName.slice(0, 40);
+  const id = (this.getAttribute('id') || '').slice(0, 80);
+  let text = '';
+  if (!this.isContentEditable && !this.matches('input,textarea,select,option') && !this.closest('[contenteditable]')) {
+    // Only direct text, with bounded work; no form values, hidden descendants or subtree dumps.
+    for (let n = this.firstChild, i = 0; n && i < 24 && text.length < 200; n = n.nextSibling, i++) {
+      if (n.nodeType === Node.TEXT_NODE) text += n.substringData(0, 200 - text.length);
+    }
+  }
+  return { tag, selector: id ? '#' + CSS.escape(id) : tag, text, rect: {x, y, w, h},
+    viewport: { w: innerWidth, h: innerHeight }, sx: scrollX, sy: scrollY };
+}`;
 const EDITABLE = `(() => { const a = document.activeElement; return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)); })()`;
 
 /** One browser, one shown page, any number of panels looking at it. */
@@ -274,7 +291,8 @@ class Hub {
   private session: string | null = null;
   private state: State = { url: '', title: '', loading: false, back: false, forward: false };
   private seq = 0;
-  private last: { seq: number; message: Buffer } | null = null;
+  private last: Frame | null = null;
+  private pointEpoch = 0;
   private acks = new Map<number, { frame: number; left: Set<Client>; timer: ReturnType<typeof setTimeout> }>();
   private stateTimer: ReturnType<typeof setTimeout> | undefined;
   private titles: ReturnType<typeof setInterval> | undefined;
@@ -347,7 +365,7 @@ class Hub {
       cdp.on('Page.screencastFrame', (p, sid) => this.onFrame(p, sid));
       cdp.on('Page.frameStartedLoading', (p, sid) => { if (sid === this.session && p.frameId === this.shown) this.patch({ loading: true }); });
       cdp.on('Page.frameStoppedLoading', (p, sid) => { if (sid === this.session && p.frameId === this.shown) { this.patch({ loading: false }); this.refresh(); } });
-      cdp.on('Page.frameNavigated', (p, sid) => { if (sid === this.session && !p.frame.parentId) this.refresh(); });
+      cdp.on('Page.frameNavigated', (p, sid) => { if (sid === this.session && !p.frame.parentId) { this.pointEpoch++; this.refresh(); } });
       cdp.on('Page.navigatedWithinDocument', (_p, sid) => { if (sid === this.session) this.refresh(); });
       cdp.on('Page.javascriptDialogOpening', (p, sid) => {
         // A dialog freezes the page and its stream: alerts are accepted, the rest dismissed.
@@ -487,6 +505,7 @@ class Hub {
   private patch(s: Partial<State>) {
     const next = { ...this.state, ...s };
     if (JSON.stringify(next) === JSON.stringify(this.state)) return;
+    if (next.url !== this.state.url) this.pointEpoch++;
     this.state = next;
     this.broadcast({ type: 'state', ...next });
   }
@@ -519,6 +538,7 @@ class Hub {
     const key = `${sid} ${v.w}x${v.h}@${v.dpr}`;
     if (!force && key === this.applied) return;
     this.applied = key;
+    this.pointEpoch++;
     try {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: v.w, height: v.h, deviceScaleFactor: v.dpr, mobile: false }, sid);
       await cdp.send('Page.stopScreencast', {}, sid).catch(() => {});
@@ -534,7 +554,7 @@ class Hub {
     const len = Buffer.alloc(4);
     len.writeUInt32BE(header.length);
     const message = Buffer.concat([len, header, Buffer.from(p.data, 'base64')]);
-    this.last = { seq: n, message };
+    this.last = { seq: n, message, epoch: this.pointEpoch, sid: sid!, w: m.deviceWidth, h: m.deviceHeight, top: m.offsetTop, scale: m.pageScaleFactor, sx: m.scrollOffsetX, sy: m.scrollOffsetY };
     const left = new Set<Client>();
     for (const c of this.clients) {
       if (c.inflight) continue; // still drawing the last one: it gets this one (the newest) when it acks
@@ -589,6 +609,8 @@ class Hub {
       }
       case 'ack':
         return this.acked(c, num(m.n, 0, Number.MAX_SAFE_INTEGER));
+      case 'point':
+        return void this.point(c, m);
       case 'nav':
         return void this.navigate(m);
     }
@@ -607,6 +629,53 @@ class Hub {
       if (m.kind === 'down' && m.key === 'Tab') void this.editable();
     } else if (m.type === 'text' && typeof m.text === 'string' && m.text) {
       void run('Input.insertText', { text: m.text.slice(0, 100_000) });
+    }
+  }
+
+  /** Hit-test the visible top-level document. Never send input or navigate to manufacture a shot. */
+  private async point(c: Client, m: Record<string, unknown>) {
+    const { id, n, x, y } = m;
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 || typeof n !== 'number' || !Number.isSafeInteger(n) ||
+      typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y) || c.pointing) return;
+    const cdp = this.cdp, sid = this.session, f = this.last, url = this.state.url;
+    const reply = (result: object) => this.json(c, { type: 'point', id, ...result });
+    const samePage = () => this.cdp === cdp && this.session === sid && f?.epoch === this.pointEpoch && !this.state.loading;
+    if (!cdp || !sid || !f || f.sid !== sid || n !== c.sent || n !== f.seq || !samePage() || !/^https?:\/\//.test(url) ||
+      f.top !== 0 || f.scale !== 1 || x < 0 || y < 0 || x >= f.w || y >= f.h) {
+      return reply({ error: 'Point needs a current, unzoomed web page. Try again once the page settles.' });
+    }
+    c.pointing = true;
+    let objectId: string | undefined;
+    try {
+      const { frameTree } = await cdp.send('Page.getFrameTree', {}, sid);
+      const frameId = frameTree.frame.id;
+      const hit = await cdp.send('DOM.getNodeForLocation', { x: Math.floor(x), y: Math.floor(y) }, sid);
+      if (hit.frameId !== frameId || !hit.backendNodeId) return reply({ error: 'Point cannot inspect embedded frames.' });
+      const { executionContextId } = await cdp.send('Page.createIsolatedWorld', { frameId, worldName: 'zen-browser-point' }, sid);
+      const { object } = await cdp.send('DOM.resolveNode', { backendNodeId: hit.backendNodeId, executionContextId }, sid);
+      objectId = object.objectId;
+      if (!objectId) throw new Error();
+      const { result } = await cdp.send('Runtime.callFunctionOn', { objectId, functionDeclaration: POINT_DETAILS, returnByValue: true, silent: true }, sid);
+      const p = result?.value;
+      const r = p?.rect;
+      if (!samePage() || !p || !r || !/^[a-z][a-z0-9-]{0,39}$/.test(p.tag) ||
+        Math.abs(p.viewport.w - f.w) > 1 || Math.abs(p.viewport.h - f.h) > 1 ||
+        Math.abs(p.sx - f.sx) > 1 || Math.abs(p.sy - f.sy) > 1 ||
+        ![r.x, r.y, r.w, r.h].every((v) => Number.isFinite(v) && Math.abs(v) <= 1_000_000) ||
+        r.w <= 0 || r.h <= 0 || x < r.x - 1 || y < r.y - 1 || x > r.x + r.w + 1 || y > r.y + r.h + 1) {
+        return reply({ error: 'No stable element at that point. Try another spot.' });
+      }
+      const u = new URL(url);
+      u.username = u.password = '';
+      reply({ n, origin: u.origin, crop: this.last?.seq === n, pin: {
+        tag: p.tag, selector: String(p.selector).slice(0, 400), text: String(p.text).slice(0, 200),
+        url: u.href.slice(0, 400), rect: r, viewport: { w: f.w, h: f.h },
+      } });
+    } catch {
+      reply({ error: 'Cannot inspect that element. Try again once the page settles.' });
+    } finally {
+      if (objectId) void cdp.send('Runtime.releaseObject', { objectId }, sid).catch(() => {});
+      c.pointing = false;
     }
   }
 

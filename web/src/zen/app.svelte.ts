@@ -25,8 +25,8 @@ export const app = $state({
   screen: 'home' as 'home' | 'chat' | 'view',
   /** The view picked in the tab bar: the right panel beside a chat, or the page on its own. */
   view: null as View | null,
-  /** Where a chat's back arrow (phone) goes. */
   browserMode: 'web' as 'web' | 'local',
+  /** Where a chat's back arrow (phone) goes. */
   back: 'home' as 'home' | 'view',
   /** The open chat's session; 'new' a chat whose session starts with its first prompt. */
   session: null as string | null,

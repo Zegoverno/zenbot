@@ -641,8 +641,10 @@ try {
   assert.ok(await page.getByRole('tab', { name: 'Routines' }).isVisible());
   await page.goto(`${base}/?s=s1`);
   await page.locator('textarea').first().fill('keep this draft');
-  await page.getByRole('button', { name: 'Preview', exact: true }).click();
-  await page.getByRole('heading', { name: 'Preview' }).waitFor();
+  await page.getByRole('button', { name: 'Browser', exact: true }).click();
+  await page.getByRole('heading', { name: 'Browser' }).waitFor();
+  await page.getByRole('button', { name: 'Local servers', exact: true }).click();
+  await page.getByLabel('preview address').waitFor();
   await page.getByRole('button', { name: 'Back to the chat' }).click();
   assert.equal(await page.locator("textarea").first().inputValue(), "keep this draft");
 
@@ -1634,7 +1636,13 @@ try {
 <script>document.getElementById('hero').__svelte_meta = { loc: { file: 'src/Hero.svelte', line: 7, column: 2 } }; document.getElementById('hero').onclick = () => { document.title = 'clicked'; }; console.error('fixture boom');</script></body></html>`);
   }).listen(APP_PORT, '127.0.0.1');
   try {
-    await page.getByRole('tab', { name: 'Preview', exact: true }).click();
+    const browserTab = page.getByRole('tab', { name: 'Browser', exact: true });
+    const local = page.getByRole('button', { name: 'Local servers', exact: true });
+    assert.equal(await page.getByRole('tab', { name: 'Preview', exact: true }).count(), 0, 'one Browser tab');
+    await browserTab.click();
+    await local.click();
+    assert.equal(await local.getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('canvas.br-canvas').count(), 0, 'Local is the direct preview, not the stream');
     const addr = page.getByLabel('preview address');
     await addr.fill('http://example.com:5173/');
     await addr.press('Enter');
@@ -1756,7 +1764,31 @@ try {
       child.kill('SIGKILL');
       rmSync(path.dirname(throwaway), { recursive: true, force: true });
     }
+    if (shots) await page.screenshot({ path: `${shotDir}/browser-local-1300.png` });
+    const webAddr = page.getByLabel('browser address');
+    await page.getByRole('button', { name: 'Open current address in Web' }).click();
+    const vmNested = `http://127.0.0.1:${APP_PORT}/nested/page?q=one#two`;
+    await untilAsync(async () => (await webAddr.inputValue()) === vmNested, 'share follows Local path, query and fragment');
+    await local.click();
+    await routeIs(nested);
+    assert.ok(await forward.isDisabled() && !(await back.isDisabled()), 'switching modes retains the Local iframe and history');
     await page.getByRole('tab', { name: 'Files', exact: true }).click();
+    await page.keyboard.press('g');
+    await page.keyboard.press('p');
+    await addr.waitFor();
+    assert.equal(await local.getAttribute('aria-pressed'), 'true', 'g p still opens Local');
+    await routeIs(nested);
+    let streamOpened = false;
+    const watch = (ws) => { if (ws.url().endsWith('/browser/ws')) streamOpened = true; };
+    page.on('websocket', watch);
+    await page.goto(`${base}/?s=s1&view=preview`);
+    await devFrame.locator('#hero').waitFor();
+    assert.equal(streamOpened, false, 'a legacy Preview link lands directly in Local and never connects to Chromium');
+    page.off('websocket', watch);
+    await page.getByRole('button', { name: 'dev servers', exact: true }).click();
+    await row(APP_PORT).getByRole('button', { name: `Open ${appName} in Web`, exact: true }).click();
+    await webAddr.waitFor();
+    await untilAsync(async () => (await webAddr.inputValue()) === vmNested, 'share from the server list opens Web');
   } finally {
     devApp.close();
   }
@@ -1765,7 +1797,12 @@ try {
   // mouse, keys, paste, wheel and touch sent back, the address bar, one tab, and the lists.
   {
     const addr = page.getByLabel('browser address');
-    const openTab = async () => { if (!(await addr.isVisible())) await page.getByRole('tab', { name: 'Browser', exact: true }).click(); };
+    const openTab = async () => {
+      if (await addr.isVisible()) return;
+      const tab = page.getByRole('tab', { name: 'Browser', exact: true });
+      if (await tab.getAttribute('aria-selected') !== 'true') await tab.click();
+      await page.getByRole('button', { name: 'Web', exact: true }).click();
+    };
     await openTab();
     const canvas = page.locator('.pane.view canvas.br-canvas');
     const frames = async () => Number((await canvas.getAttribute('data-frames')) ?? 0);
@@ -1788,8 +1825,41 @@ try {
     await addr.press('Enter');
     await page.waitForTimeout(400);
     assert.equal(await addr.inputValue(), pageUrl, 'file: is refused');
-    // A click on the canvas reaches the page: the box turns blue and the title changes.
     const at = async (x, y) => { const b = await canvas.boundingBox(); return [b.x + x, b.y + y]; };
+    const webPoint = page.getByRole('button', { name: 'Point', exact: true });
+    const webChip = page.getByLabel('context from Preview (zen)', { exact: true });
+    await webPoint.click();
+    await page.mouse.click(...(await at(260, 75)));
+    await page.getByText('No stable element at that point.').waitFor();
+    assert.equal(await webChip.count(), 0, 'a background miss never attaches a screenshot');
+    await page.mouse.click(...(await at(70, 70)));
+    await webChip.waitFor();
+    assert.equal(await pixel(70, 70), 'red', 'Point never clicks the page');
+    assert.match(await webChip.getAttribute('title'), /#1 div \(source unknown\)[\s\S]*selector #btn/);
+    await page.mouse.click(...(await at(80, 75)));
+    await untilAsync(async () => (await webChip.getAttribute('title')).includes('#2 div'), 'second streamed pick uses #2');
+    await webChip.getByText('saving…').waitFor({ state: 'detached' });
+    assert.equal(await webChip.locator('img').count(), 2, 'both shots are crops from the displayed frame');
+    const [r, g, b] = await webChip.locator('img').first().evaluate(async (image) => {
+      await image.decode();
+      const c = document.createElement('canvas');
+      const ctx = c.getContext('2d');
+      ctx.drawImage(image, 0, 0);
+      return [...ctx.getImageData(10, 10, 1, 1).data];
+    });
+    assert.ok(r > 200 && g < 60 && b < 60, 'the crop shows the red element the owner saw');
+    const composer = page.getByRole('textbox', { name: 'message', exact: true });
+    await composer.fill('Compare #1 with #2 in Web');
+    await page.getByRole('button', { name: 'send', exact: true }).click();
+    await until(() => prompts.at(-1)?.includes('Compare #1 with #2 in Web'), 'Web pins go with the chat prompt');
+    const webShot = prompts.at(-1).match(/\(attached ~\/inbox\/(\d{4}-\d{2}-\d{2}\/browser-\d+(?:-[a-z0-9]+)?\.png)\)/);
+    assert.ok(webShot, 'the Web crop is saved and attached');
+    const crop = readFileSync(path.join(HOME, 'inbox', webShot[1]));
+    assert.deepEqual([crop.readUInt32BE(16), crop.readUInt32BE(20)], [200, 100], 'element-sized crop, not a substitute screenshot');
+    await page.getByText('Streaming answer, done.').last().waitFor();
+
+    // A click on the canvas reaches the page with Point off.
+    await webPoint.click();
     await page.mouse.click(...(await at(70, 70)));
     await untilAsync(async () => (await pixel(70, 70)) === 'blue', 'a click reaches the page');
     await untilAsync(async () => (await addr.getAttribute('title')) === 'clicked', 'the title follows');
@@ -1908,8 +1978,17 @@ try {
       const pb = await pcanvas.boundingBox();
       const cw = await pcanvas.evaluate((c) => [c.width, c.height, c.style.width]);
       assert.ok(pb.width <= 390 && cw[0] === Math.round(pb.width) && cw[1] > 300, `a phone-wide frame, as tall as the panel (got ${cw})`);
+      await ph.getByRole('button', { name: 'Point', exact: true }).tap();
       await ph.touchscreen.tap(pb.x + 70, pb.y + 70);
-      await untilAsync(async () => (await pixelOf(pcanvas, 70, 70)) === 'blue', 'a tap clicks');
+      await ph.getByText('#1 div: back to the chat to write your comment').waitFor();
+      assert.equal(await pixelOf(pcanvas, 70, 70), 'red', 'Point intercepts a phone tap');
+      await ph.getByRole('button', { name: 'Back to the chat' }).click();
+      await ph.getByLabel('context from Preview (zen)', { exact: true }).waitFor();
+      await ph.getByLabel('remove context from Preview (zen)').click();
+      await ph.getByRole('button', { name: 'Browser', exact: true }).click();
+      await untilAsync(async () => (await pixelOf(pcanvas, 70, 70).catch(() => '')) === 'red', 'the phone returns to the streamed page');
+      await ph.touchscreen.tap(pb.x + 70, pb.y + 70);
+      await untilAsync(async () => (await pixelOf(pcanvas, 70, 70)) === 'blue', 'a normal tap clicks');
       const cdp = await ctx.newCDPSession(ph);
       const touchAt = (type, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: pb.x + 200, y: pb.y + y }] });
       await touchAt('touchStart', 500);
@@ -1918,6 +1997,11 @@ try {
       await untilAsync(async () => Number(reported.scroll) >= 150, `a drag scrolls the page (got ${reported.scroll})`);
       assert.equal(await ph.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'no sideways scroll at 390px');
       if (shots) await ph.screenshot({ path: `${shotDir}/browser-390.png` });
+      await ph.goto(`${base}/?s=s1&view=preview`);
+      await ph.getByRole('heading', { name: 'Browser' }).waitFor();
+      await ph.getByLabel('preview address').waitFor();
+      assert.equal(await ph.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'Local fits at 390px');
+      if (shots) await ph.screenshot({ path: `${shotDir}/browser-local-390.png` });
     } finally {
       await ctx.close();
     }

@@ -14,8 +14,10 @@
   // back and forward, f favorite, t to read, o the lists.
   import { onMount } from 'svelte';
   import { commands as registerCommands } from '../keys.svelte.ts';
-  import { notice } from '../app.svelte.ts';
+  import { app, notice } from '../app.svelte.ts';
   import { browserLists, type BrowserItem, type BrowserLists } from '../api.ts';
+  import { addBrowserPin, savePinImage } from '../browser-pins.ts';
+  import { MAX_PIN_IMAGE, readPin, type Pin } from '../preview.ts';
   import { decodeFrame, MODIFIER_KEYS, modsOf, shown, wheelPixels } from '../browser.ts';
 
   let { destination = '' }: { destination?: string } = $props();
@@ -35,6 +37,12 @@
   let sink: HTMLTextAreaElement | undefined = $state();
   let addr: HTMLInputElement | undefined = $state();
   let frameSize = $state({ w: 0, h: 0 });
+  let pointing = $state(false);
+  let drawn = $state(0);
+  let pointId = 0;
+  let pendingPoint: { id: number; n: number; session: string | null } | null = null;
+  let pointTimer: ReturnType<typeof setTimeout> | undefined;
+  let gesture: { id: number; x: number; y: number } | null = null;
   let ws: WebSocket | null = null;
   /** A touch device raises the keyboard only for a focused text field in the page. */
   let touching = false;
@@ -53,6 +61,11 @@
     if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m));
   };
   const nav = (action: string, url?: string) => send({ type: 'nav', action, url });
+  function openDestination() {
+    if (!pendingDestination) return;
+    nav('goto', pendingDestination);
+    pendingDestination = '';
+  }
 
   function go() {
     const t = address.trim();
@@ -61,6 +74,60 @@
     editing = false;
     addr?.blur();
     sink?.focus({ preventScroll: true });
+  }
+
+  function togglePoint() {
+    pointing = !pointing;
+    if (pointing) sink?.blur();
+  }
+
+  function inspect(e: PointerEvent) {
+    if (pendingPoint) return;
+    const n = drawn;
+    if (!n || status !== 'ready') return;
+    const id = ++pointId;
+    pendingPoint = { id, n, session: app.session };
+    send({ type: 'point', id, n, ...point(e) });
+    pointTimer = setTimeout(() => {
+      pendingPoint = null;
+      notice('Point timed out. Try again.');
+    }, 3000);
+  }
+
+  /** Only crop the actual drawn frame, with matching geometry. Never reload to create a substitute. */
+  function crop(pin: Pin) {
+    if (!canvas || pin.viewport.w !== frameSize.w || pin.viewport.h !== frameSize.h) return null;
+    const kx = canvas.width / frameSize.w, ky = canvas.height / frameSize.h;
+    if (!(kx > 0 && ky > 0) || Math.abs(kx - ky) > 0.02) return null;
+    const { x, y, w, h } = pin.rect;
+    const l = Math.max(0, Math.floor(x * kx)), t = Math.max(0, Math.floor(y * ky));
+    const r = Math.min(canvas.width, Math.ceil((x + w) * kx)), b = Math.min(canvas.height, Math.ceil((y + h) * ky));
+    if (r <= l || b <= t || (r - l) * (b - t) > 4_000_000) return null;
+    const out = document.createElement('canvas');
+    out.width = r - l;
+    out.height = b - t;
+    const ctx = out.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(canvas, l, t, out.width, out.height, 0, 0, out.width, out.height);
+    const image = out.toDataURL('image/png');
+    return image.length <= (MAX_PIN_IMAGE * 4) / 3 + 32 ? image : null;
+  }
+
+  function gotPoint(m: Record<string, any>) {
+    const p = pendingPoint;
+    if (!p || m.id !== p.id) return;
+    pendingPoint = null;
+    clearTimeout(pointTimer);
+    if (p.session !== app.session) return;
+    if (typeof m.error === 'string') return notice(m.error);
+    const pin = readPin({ zen: 'preview', type: 'pin', pin: m.pin });
+    if (!pin) return notice('No element at that point.');
+    if (m.crop === true && m.n === drawn && p.n === drawn) pin.image = crop(pin);
+    const image = pin.image;
+    if (typeof m.origin !== 'string') return;
+    addBrowserPin(pin, m.origin, image ? async () => {
+      pin.saved = { path: (await savePinImage(image, `browser-${Date.now()}.png`)).path };
+    } : undefined);
   }
 
   // ---- the lists ----
@@ -110,19 +177,20 @@
     sendView();
   });
 
-  async function draw(n: number, w: number, h: number, jpeg: Uint8Array) {
+  async function draw(sock: WebSocket, n: number, w: number, h: number, jpeg: Uint8Array) {
     try {
       const bitmap = await createImageBitmap(new Blob([jpeg as BlobPart], { type: 'image/jpeg' }));
-      if (canvas) {
+      if (canvas && ws === sock && n >= drawn) {
         canvas.width = bitmap.width;
         canvas.height = bitmap.height;
         canvas.getContext('2d')?.drawImage(bitmap, 0, 0);
         frameSize = { w, h };
         canvas.dataset.frames = String(n);
+        drawn = n;
       }
       bitmap.close();
     } finally {
-      send({ type: 'ack', n });
+      if (ws === sock) send({ type: 'ack', n });
     }
   }
 
@@ -140,7 +208,11 @@
     sock.onmessage = (e) => {
       if (typeof e.data !== 'string') {
         const f = decodeFrame(e.data as ArrayBuffer);
-        if (f) void draw(f.head.n, f.head.w, f.head.h, f.jpeg);
+        if (f) {
+          status = 'ready';
+          openDestination();
+          void draw(sock, f.head.n, f.head.w, f.head.h, f.jpeg);
+        }
         return;
       }
       let m: Record<string, any>;
@@ -152,18 +224,19 @@
       if (m.type === 'state') page = { url: String(m.url ?? ''), title: String(m.title ?? ''), loading: m.loading === true, back: m.back === true, forward: m.forward === true };
       else if (m.type === 'status') {
         status = m.state === 'ready' ? 'ready' : m.state === 'offline' ? 'offline' : 'connecting';
-        if (status === 'ready' && pendingDestination) {
-          nav('goto', pendingDestination);
-          pendingDestination = '';
-        }
+        if (status === 'ready') openDestination();
       }
-      else if (m.type === 'editable' && touching) {
+      else if (m.type === 'point') gotPoint(m);
+      else if (m.type === 'editable' && touching && !pointing) {
         if (m.on) sink?.focus({ preventScroll: true });
         else sink?.blur();
       }
     };
     sock.onclose = () => {
       if (ws === sock) ws = null;
+      drawn = 0;
+      pendingPoint = null;
+      clearTimeout(pointTimer);
       status = 'connecting';
       if (alive) retry = setTimeout(connect, 1500);
     };
@@ -181,6 +254,13 @@
 
   function pdown(e: PointerEvent) {
     if (!frameSize.w) return;
+    if (pointing) {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      canvas!.setPointerCapture(e.pointerId);
+      gesture = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      return;
+    }
     if (e.pointerType !== 'mouse') {
       touching = true;
       touch = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
@@ -194,6 +274,7 @@
     send({ type: 'mouse', kind: 'down', ...point(e), button: BUTTON[e.button] ?? 0, buttons: e.buttons, clicks: e.detail || 1, mods: modsOf(e) });
   }
   function pmove(e: PointerEvent) {
+    if (pointing) return;
     if (e.pointerType !== 'mouse') {
       if (!touch || touch.id !== e.pointerId) return;
       const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
@@ -211,6 +292,11 @@
     send({ type: 'mouse', kind: 'move', ...point(e), button: 0, buttons: e.buttons, mods: modsOf(e) });
   }
   function pup(e: PointerEvent) {
+    if (pointing) {
+      if (gesture?.id === e.pointerId && Math.hypot(e.clientX - gesture.x, e.clientY - gesture.y) < 8) inspect(e);
+      gesture = null;
+      return;
+    }
     if (e.pointerType !== 'mouse') {
       if (touch?.id === e.pointerId && !touch.moved) {
         const p = point(e);
@@ -268,6 +354,7 @@
     { id: 'browser-toread', title: queued ? 'Remove from To read' : 'Add to To read', icon: 'list', key: 't', ring: 3, enabled: () => listable, run: () => toggle('toread') },
     { id: 'browser-lists', title: 'Favorites and To read', icon: 'files', key: 'o', ring: 4, run: () => { menu = !menu; if (menu) void loadLists(); } },
     { id: 'browser-back', title: 'Back', icon: 'prev', key: 'b', ring: 5, enabled: () => page.back, run: () => nav('back') },
+    { id: 'browser-point', title: pointing ? 'Stop pointing' : 'Point at an element', icon: 'hand', key: 'p', enabled: () => listable && status === 'ready' && !!drawn, run: togglePoint },
     { id: 'browser-forward', title: 'Forward', icon: 'next', key: 'n', enabled: () => page.forward, run: () => nav('forward') },
   ]);
 
@@ -278,6 +365,8 @@
       alive = false;
       clearTimeout(retry);
       clearTimeout(viewTimer);
+      clearTimeout(pointTimer);
+      pendingPoint = null;
       ws?.close();
     };
   });
@@ -309,6 +398,7 @@
     <button type="button" class="dim" onclick={() => nav(page.loading ? 'stop' : 'reload')} aria-label={page.loading ? 'stop loading' : 'reload page'} title={page.loading ? 'Stop (r)' : 'Reload (r)'}>{page.loading ? '✕' : '↻'}</button>
     <input class="br-addr" bind:this={addr} bind:value={address} onfocus={() => (editing = true)} onblur={() => { editing = false; address = shown(page.url); }} onkeydown={(e) => { if (e.key === 'Escape') (e.currentTarget as HTMLInputElement).blur(); }} placeholder="Search or type a web address" aria-label="browser address" title={page.title} spellcheck="false" autocapitalize="off" autocomplete="off" />
     <button type="submit" class="dim">Go</button>
+    <button type="button" class="br-point" class:on={pointing} aria-pressed={pointing} onclick={togglePoint} disabled={!listable || status !== 'ready' || !drawn} title="Pick an element without clicking the page (p)">Point</button>
     <button type="button" class="br-star" class:on={favorite} onclick={() => toggle('favorites')} disabled={!listable} aria-pressed={favorite} aria-label="favorite" title={favorite ? 'In Favorites: remove (f)' : 'Add to Favorites (f)'}>{favorite ? '★' : '☆'}</button>
     <button type="button" class="br-read" class:on={queued} onclick={() => toggle('toread')} disabled={!listable} aria-pressed={queued} title={queued ? 'In To read: remove (t)' : 'Add to To read (t)'}>{queued ? '✓ To read' : '+ To read'}</button>
     <button type="button" class="br-lists" class:on={menu} onclick={() => { menu = !menu; if (menu) void loadLists(); }} aria-expanded={menu} aria-label="lists" title="Favorites and To read (o)">Lists ▾</button>
@@ -324,13 +414,14 @@
       <canvas
         bind:this={canvas}
         class="br-canvas"
+        class:pointing
         aria-label="browser page"
         style:width={frameSize.w ? `${frameSize.w}px` : null}
         style:height={frameSize.h ? `${frameSize.h}px` : null}
         onpointerdown={pdown}
         onpointermove={pmove}
         onpointerup={pup}
-        onpointercancel={() => (touch = null)}
+        onpointercancel={() => { touch = null; gesture = null; }}
         onwheel={wheel}
         oncontextmenu={(e) => e.preventDefault()}
       ></canvas>
@@ -366,12 +457,14 @@
 <style>
   .br { height: 100%; display: flex; flex-direction: column; min-height: 0; }
   .br-bar { display: flex; gap: 6px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--faint); flex: none; font-size: 13px; }
+  @media (max-width: 600px) { .br-bar { flex-wrap: wrap; } }
+  .br-canvas.pointing { cursor: crosshair; }
   .br-bar button:disabled { opacity: 0.4; cursor: default; }
   .br-addr { flex: 1; min-width: 6em; font: inherit; font-family: var(--mono); font-size: 12.5px; padding: 3px 8px; border: 1px solid var(--faint); border-radius: 6px; background: var(--paper); color: var(--ink); }
   .br-star { font-size: 16px; line-height: 1; padding: 0 4px; color: var(--dim); }
   .br-star.on { color: var(--accent); }
-  .br-read, .br-lists { padding: 2px 10px; border-radius: 6px; border: 1px solid var(--faint); color: var(--dim); white-space: nowrap; flex: none; }
-  .br-read.on { color: var(--paper); background: var(--accent); border-color: var(--accent); }
+  .br-read, .br-lists, .br-point { padding: 2px 10px; border-radius: 6px; border: 1px solid var(--faint); color: var(--dim); white-space: nowrap; flex: none; }
+  .br-read.on, .br-point.on { color: var(--paper); background: var(--accent); border-color: var(--accent); }
   .br-lists.on { background: color-mix(in srgb, var(--faint) 45%, transparent); }
   .br-box { position: relative; flex: 1; min-height: 0; overflow: hidden; background: color-mix(in srgb, var(--faint) 25%, transparent); }
   .br-view { position: absolute; inset: 0; overflow: hidden; }

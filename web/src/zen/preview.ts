@@ -93,8 +93,8 @@ export function readPin(data: unknown): Pin | null {
 export const where = (s: Source | null) => (s ? [s.file, s.line, s.column].filter((x) => x !== undefined).join(':') : '');
 
 /** The context block's text for the pins, numbered as the owner refers to them (#1, #2…). */
-export function pinsText(origin: string, pins: Pin[]): string {
-  const lines = [`Preview of ${origin}: the owner pointed at ${pins.length === 1 ? 'one element' : `${pins.length} elements`}.`];
+export function pinsText(origin: string | null, pins: Pin[]): string {
+  const lines = [`Preview${origin ? ` of ${origin}` : ' (across pages)'}: the owner pointed at ${pins.length === 1 ? 'one element' : `${pins.length} elements`}.`];
   let shot = 0;
   pins.forEach((p, i) => {
     const name = `${p.tag}${p.text ? ` "${p.text.slice(0, 60)}"` : ''}`;
