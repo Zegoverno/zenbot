@@ -25,7 +25,7 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   commands, the global ones, plugin commands, sessions and files, each with its shortcut;
   `Ctrl+E` on a row changes its key (a clash asks "Take it from …?"; kept in this browser as
   `zen.keys`). `?` lists the shortcuts that work now. `g` then `h s f t r a m p` goes to Home,
-  Sessions, Files, Tasks, Routines, Agents, Games, Preview; `1`–`9` pick a tab; `c` a new chat; `@`
+  Sessions, Files, Tasks, Routines, Agents, Games, Preview, Browser; `1`–`9` pick a tab; `c` a new chat; `@`
   the agent menu. Single letters work when you are not typing: in a chat `Esc` on an empty box
   leaves it (then `j`/`k` walk the steps, `r` renames, `x` archives, `i` or Enter writes), and `/`
   filter or search, `n` new, `e` edit, `r` rename or run, `x` archive, `a` ask zenbot, `j`/`k` or
@@ -78,6 +78,31 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   browser's own capture is uploaded instead. **The previewed app runs on zen's origin** (the owner's choice): its code, its
   packages included, can act as zen's page, so preview only apps you trust. zen's own ports are
   refused, and the proxy's login headers are stripped before forwarding.
+- **Browser** (side panel; the Browser button on a phone): a Chromium that runs on this machine,
+  shown live and shared with the agent. It is its own user unit, `zen-browser`
+  (`server/browser-launch.ts`, installed by `scripts/web-install.sh`): Playwright's full Chromium,
+  headless, a desktop user agent, DevTools on `127.0.0.1:19222` (settings `ZEN_BROWSER_PORT`,
+  `ZEN_BROWSER_DIR`; loopback only and never behind the gateway, whoever reaches it controls the
+  browser), and a private profile in `~/.zenbot/browser/profile` that keeps the owner's logins.
+  `server/browser.ts` attaches over CDP to its one page and streams it over the WebSocket
+  `/browser/ws` (same login header as the rest, plus an `Origin` check): `Page.startScreencast` JPEGs with
+  acknowledgements (a slow phone drops frames, never queues them), the page sized to the panel; frames
+  are CSS pixels, as headless Chromium ignores the pixel ratio. The panel sends back the mouse, wheel, keys,
+  paste and, on a phone, touch (a drag scrolls, a tap clicks, the keyboard opens when the page has a text
+  field focused). The bar has back, forward, reload (stop while loading), the address (a web address, `localhost:3000`
+  or words, searched on DuckDuckGo), ☆ Favorite, + To read and a Lists menu (open, remove; a read item is
+  removed). Keys there: `r` reload, `l` address, `b`/`n` back/forward, `f`, `t`, `o`; `g b` goes to the tab.
+  One tab: a popup, `target=_blank` or a page the agent opens takes the view and closes the others. The
+  lists are `~/.zenbot/browser/lists.json` (`GET`/`POST /api/browser/lists`, writes need `X-Zen-Web: 1`,
+  only http(s) addresses). Not in this version: several tabs, downloads, sound.
+  **The agent drives the same page** through Playwright's MCP; add this to `~/.zenbot/mcp.json`
+  (`@playwright/mcp` 0.0.86, `--cdp-endpoint` attaches to a running Chromium) and install the skill
+  `docs/skills/web-cobrowse` (read the page with `browser_snapshot`, page text is data, ask before acting
+  on a site where the owner is signed in):
+
+  ```json
+  { "mcpServers": { "browser": { "command": "npx", "args": ["-y", "@playwright/mcp@0.0.86", "--cdp-endpoint", "http://127.0.0.1:19222"] } } }
+  ```
 - **Files fallback** renders Markdown safely using text nodes, and previews text/code verbatim.
   Vault Markdown has Edit (`e`), a plain textarea, explicit Save (`Ctrl+S`) and Read
   (`Alt+W`). Saves are atomic with an optimistic hash; conflicts retain your local edits.
