@@ -1,5 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import { decodeFrame, modsOf, shown, wheelPixels } from './browser.ts';
+import { decodeFrame, discussContext, modsOf, shown, wheelPixels } from './browser.ts';
+
+describe('Discuss page context', () => {
+  it('includes the title and HTTP(S) address, with a single-line title', () => {
+    expect(discussContext('https://example.com/path', '  A page\n title  ')).toBe('Title: A page title\nURL: https://example.com/path');
+  });
+  it('strips credentials, query and fragment, and omits titles that could echo them', () => {
+    for (const raw of [
+      'https://user:password@example.com/path',
+      'https://example.com/path?token=secret',
+      'http://example.com/path#private',
+    ]) {
+      expect(discussContext(raw, raw)).toBe('URL: ' + new URL(raw).origin + '/path');
+    }
+  });
+  it('refuses non-web schemes and malformed URLs', () => {
+    for (const raw of ['', 'about:blank', 'file:///tmp/page', 'javascript:void(0)', 'https://']) {
+      expect(discussContext(raw, 'Test')).toBeNull();
+    }
+  });
+});
 
 const message = (head: object, jpeg: number[]) => {
   const h = new TextEncoder().encode(JSON.stringify(head));

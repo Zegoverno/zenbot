@@ -286,6 +286,7 @@ const EDITABLE = `(() => { const a = document.activeElement; return !!a && (a.is
 /** One browser, one shown page, any number of panels looking at it. */
 class Hub {
   private clients = new Set<Client>();
+  private finger: { client: Client; sid: string } | null = null;
   private cdp: Cdp | null = null;
   private connecting = false;
   private retry: ReturnType<typeof setTimeout> | undefined;
@@ -319,6 +320,10 @@ class Hub {
       } catch {} // a malformed message is ignored
     };
     conn.onclose = () => {
+      if (this.finger?.client === c) {
+        void this.cdp?.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }, this.finger.sid).catch(() => {});
+        this.finger = null;
+      }
       this.clients.delete(c);
       if (!this.clients.size) this.idle = setTimeout(() => this.disconnect(), 10_000);
       else void this.applyView();
@@ -573,7 +578,7 @@ class Hub {
 
   private push(c: Client) {
     const f = this.last;
-    if (!f || f.seq <= c.sent || c.inflight.size >= FRAME_WINDOW) return;
+    if (!f || f.seq <= c.sent || c.inflight.size >= (f.message.length <= 32 * 1024 ? 2 * FRAME_WINDOW : FRAME_WINDOW)) return;
     if (c.inflight.size && [...c.inflight.values()].reduce((a, b) => a + b, f.message.length) > WINDOW_BYTES) return;
     c.sent = f.seq;
     c.inflight.set(f.seq, f.message.length);
@@ -608,11 +613,29 @@ class Hub {
     }
     if (!cdp || !sid) return;
     const run = (method: string, params: object) => cdp.send(method, params, sid).catch(() => {});
-    if ((m.type === 'wheel' || m.type === 'key' || (m.type === 'mouse' && m.kind === 'down'))
+    if ((m.type === 'wheel' || m.type === 'key' || (m.type === 'touch' && m.kind === 'start') || (m.type === 'mouse' && m.kind === 'down'))
       && c.view && [...this.clients].at(-1) !== c) {
       this.clients.delete(c);
       this.clients.add(c);
       void this.applyView();
+    }
+    if (m.type === 'touch') {
+      // Let Chromium do hit testing, touch-action, scroll latching and fling physics.
+      const kind = m.kind;
+      if (!['start','move','end','cancel'].includes(kind)) return;
+      const contact = kind === 'start' || kind === 'move';
+      if (contact && (![m.x, m.y].every((v) => Number.isFinite(v) && v >= 0 && v < 20000))) return;
+      if (this.finger?.sid !== sid) this.finger = null;
+      if (kind === 'start') {
+        if (this.finger) return;
+        this.finger = { client: c, sid };
+      } else if (this.finger?.client !== c) return;
+      if (!contact) this.finger = null;
+      void run('Input.dispatchTouchEvent', {
+        type: kind === 'start' ? 'touchStart' : kind === 'move' ? 'touchMove' : kind === 'end' ? 'touchEnd' : 'touchCancel',
+        touchPoints: contact ? [{ x: m.x, y: m.y, id: 0 }] : [],
+      }).then(() => { if (kind === 'end' && this.session === sid) void this.editable(); });
+      return;
     }
     if (m.type === 'mouse' || m.type === 'wheel') {
       const p = mouseParams(m);

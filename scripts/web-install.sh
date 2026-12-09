@@ -50,7 +50,7 @@ install_browser() { # node
   local node=$1 unit=$HOME/.config/systemd/user/zen-browser.service new port i
   port=$(setting ZEN_BROWSER_PORT); port=${port:-19222}
   new="[Unit]
-Description=zen's VM browser (Chromium, DevTools on 127.0.0.1:$port)
+Description=zen's shared browser (Chromium, DevTools on 127.0.0.1:$port)
 
 [Service]
 WorkingDirectory=$APPS/current

@@ -493,6 +493,7 @@ const TEST_PAGE = `<!doctype html><title>zen test page</title><body style="margi
 <button id="signin" style="position:absolute;left:20px;top:300px;width:200px;height:40px" onclick="window.open('/auth', 'auth', 'width=400,height=300')">sign in</button>
 <script>addEventListener('message', (e) => fetch('/report?msg=' + encodeURIComponent(e.data)));
 document.getElementById('in').oninput = (e) => fetch('/report?typed=' + encodeURIComponent(e.target.value));
+addEventListener('touchstart', () => fetch('/report?touch=native'), {passive:true});
 addEventListener('scroll', () => fetch('/report?scroll=' + Math.round(scrollY)));</script>`;
 const testPage = createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
@@ -1819,6 +1820,33 @@ try {
     await addr.press('Enter');
     await untilAsync(async () => (await addr.inputValue()) === pageUrl, 'the address bar follows the page');
     await untilAsync(async () => (await pixel(70, 70)) === 'red', 'the streamed frame shows the test page (a red box)');
+    // Discuss uses the current page, not the address being edited, and never sends or changes the draft.
+    const discuss = page.getByRole('button', { name: 'Discuss page', exact: true });
+    const pageChip = page.getByLabel('context from Web page', { exact: true });
+    const composer = page.getByRole('textbox', { name: 'message', exact: true });
+    const privateUrl = `${pageUrl}?token=discussion-secret#private-fragment`;
+    await addr.fill(privateUrl);
+    await addr.press('Enter');
+    await untilAsync(async () => (await addr.inputValue()) === privateUrl, 'the browser is on a URL with private components');
+    const beforeDiscuss = prompts.length;
+    await composer.fill('What is this page for?');
+    await addr.fill('https://not-navigated.example/');
+    await discuss.click();
+    await pageChip.waitFor();
+    assert.equal(await pageChip.getAttribute('title'), `URL: ${pageUrl}`, 'the draft contains only the redacted address');
+    assert.equal(await pageChip.locator('img').count(), 0, 'Discuss never attaches a screenshot');
+    assert.equal(await composer.inputValue(), 'What is this page for?');
+    assert.equal(prompts.length, beforeDiscuss, 'Discuss does not send the draft');
+    await page.getByRole('button', { name: 'send', exact: true }).click();
+    await until(() => prompts.length > beforeDiscuss, 'a normal Send submits the draft with its Web page chip');
+    assert.deepEqual(prompts.slice(beforeDiscuss), [
+      `<app_context>\n<plugin name="Web page">\nURL: ${pageUrl}\n</plugin>\n</app_context>\n\nWhat is this page for?`,
+    ], 'only safe metadata and the typed draft reach the kernel');
+    await pageChip.waitFor({ state: 'detached' });
+    await page.getByText('Streaming answer, done.').last().waitFor();
+    await addr.fill(pageUrl);
+    await addr.press('Enter');
+    await untilAsync(async () => (await addr.inputValue()) === pageUrl, 'the browser returns to the clean URL');
     // Other schemes never open: the page stays.
     await addr.fill('file:///etc/passwd');
     await addr.press('Enter');
@@ -1847,10 +1875,15 @@ try {
       return [...ctx.getImageData(10, 10, 1, 1).data];
     });
     assert.ok(r > 200 && g < 60 && b < 60, 'the crop shows the red element the owner saw');
-    const composer = page.getByRole('textbox', { name: 'message', exact: true });
+    await discuss.click();
+    assert.equal(await pageChip.getAttribute('title'), `Title: zen test page\nURL: ${pageUrl}`);
+    assert.equal(await webPoint.getAttribute('aria-pressed'), 'true', 'Discuss leaves Point armed');
+    assert.equal(await webChip.locator('img').count(), 2, 'the page chip does not replace Point pins');
+    await page.getByLabel('remove context from Web page', { exact: true }).click();
     await composer.fill('Compare #1 with #2 in Web');
     await page.getByRole('button', { name: 'send', exact: true }).click();
     await until(() => prompts.at(-1)?.includes('Compare #1 with #2 in Web'), 'Web pins go with the chat prompt');
+    assert.ok(!prompts.at(-1).includes('<plugin name="Web page">'), 'the removed chip does not go with the prompt');
     const webShot = prompts.at(-1).match(/\(attached ~\/inbox\/(\d{4}-\d{2}-\d{2}\/browser-\d+(?:-[a-z0-9]+)?\.png)\)/);
     assert.ok(webShot, 'the Web crop is saved and attached');
     const crop = readFileSync(path.join(HOME, 'inbox', webShot[1]));
@@ -1977,17 +2010,22 @@ try {
       const pb = await pcanvas.boundingBox();
       const cw = await pcanvas.evaluate((c) => [c.width, c.height, c.style.width]);
       assert.ok(pb.width <= 390 && cw[0] === Math.round(pb.width) && cw[1] > 300, `a phone-wide frame, as tall as the panel (got ${cw})`);
+      await ph.getByRole('button', { name: 'Discuss page', exact: true }).tap();
+      await ph.getByText('Page attached. Go back to the chat to write your comment.').waitFor();
       await ph.getByRole('button', { name: 'Point', exact: true }).tap();
       await ph.touchscreen.tap(pb.x + 70, pb.y + 70);
       await ph.getByText('#1 div: back to the chat to write your comment').waitFor();
       assert.equal(await pixelOf(pcanvas, 70, 70), 'red', 'Point intercepts a phone tap');
       await ph.getByRole('button', { name: 'Back to the chat' }).click();
+      await ph.getByLabel('context from Web page', { exact: true }).waitFor();
+      await ph.getByLabel('remove context from Web page', { exact: true }).click();
       await ph.getByLabel('context from Preview (zen)', { exact: true }).waitFor();
       await ph.getByLabel('remove context from Preview (zen)').click();
       await ph.getByRole('button', { name: 'Browser', exact: true }).click();
       await untilAsync(async () => (await pixelOf(pcanvas, 70, 70).catch(() => '')) === 'red', 'the phone returns to the streamed page');
       await ph.touchscreen.tap(pb.x + 70, pb.y + 70);
       await untilAsync(async () => (await pixelOf(pcanvas, 70, 70)) === 'blue', 'a normal tap clicks');
+      await untilAsync(async () => reported.touch === 'native', 'the VM page receives a real touch contact');
       const cdp = await ctx.newCDPSession(ph);
       const touchAt = (type, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: pb.x + 200, y: pb.y + y }] });
       await touchAt('touchStart', 500);

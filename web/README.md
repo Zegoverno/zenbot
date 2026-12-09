@@ -94,6 +94,9 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   removed). Keys there: `r` reload, `l` address, `b`/`n` back/forward, `f`, `t`, `o`; `g b` goes to the tab.
   Point on a Web page adds the element and, when a safe crop is available, the frame you saw to
   the same numbered chat pins as Local servers. Open a Local server in Web to share it with the agent.
+  Discuss adds a removable Web page chip to the current chat draft without sending it. The chip
+  contains only the HTTP(S) link and page title: credentials, query and fragment are stripped,
+  and when anything is stripped the title is omitted so it cannot echo those values.
   One page is visible at a time. A sign-in popup keeps its opener and returns to it when closed. The
   lists are `~/.zenbot/browser/lists.json` (`GET`/`POST /api/browser/lists`, writes need `X-Zen-Web: 1`,
   only http(s) addresses). Not in this version: several tabs, downloads, sound.
@@ -205,3 +208,5 @@ secrets, regular files only) and is streamed as `application/octet-stream` with 
 Any signed-in user can stop or restart the owner's own dev servers from Browser → Local servers (processes of the
 server's user on ports 3000–9999); system services (cgroup `/system.slice/`), zen's own ports and
 the web server's own unit are never listed, and a port that isn't listed is a 404.
+
+For the shared browser only, set `ZEN_BROWSER_EXECUTABLE=/absolute/path/to/chrome` in `~/.config/zen-web.env` to use an independently updated stable Chrome binary. Restart the browser unit after changing this setting. Without it the launcher uses the existing Chromium discovery path.

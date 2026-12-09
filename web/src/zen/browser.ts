@@ -1,5 +1,5 @@
 // The Browser tab's pure parts: reading a frame from the stream, the modifier bits and the address
-// shown. The socket and the input are in views/Browser.svelte; the server side is server/browser.ts.
+// shown or shared. The socket and the input are in views/Browser.svelte; the server side is server/browser.ts.
 
 export type FrameHead = { n: number; w: number; h: number };
 
@@ -26,6 +26,21 @@ export const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGra
 
 /** The address bar's text for a page: nothing for a blank one. */
 export const shown = (url: string) => (url === 'about:blank' ? '' : url);
+
+/** Metadata only. Strip URL secrets and omit the title if it could echo the stripped parts. */
+export function discussContext(raw: string, title: string): string | null {
+  if (!/^https?:\/\//i.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    const redacted = url.username || url.password || url.search || url.hash;
+    url.username = url.password = url.search = url.hash = '';
+    if (url.href.length > 2000) return null;
+    const label = redacted ? '' : title.replace(/[\p{Cc}\p{Cf}\p{Z}]+/gu, ' ').trim().slice(0, 300);
+    return label ? `Title: ${label}\nURL: ${url.href}` : `URL: ${url.href}`;
+  } catch {
+    return null;
+  }
+}
 
 /** A wheel event's distance in pixels (lines and pages scaled). */
 export const wheelPixels = (delta: number, mode: number, page: number) => delta * (mode === 1 ? 40 : mode === 2 ? page : 1);

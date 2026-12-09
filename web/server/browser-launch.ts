@@ -35,7 +35,7 @@ export function chromeArgs(profile: string, port: number, ua: string, env = proc
 }
 
 async function main() {
-  const chrome = await findChromium(process.env, undefined, true);
+  const chrome = process.env.ZEN_BROWSER_EXECUTABLE || await findChromium(process.env, undefined, true);
   if (!chrome) throw new Error('no Chromium on this machine (npx playwright install chromium)');
   const profile = path.join(DIR, 'profile');
   mkdirSync(profile, { recursive: true, mode: 0o700 });

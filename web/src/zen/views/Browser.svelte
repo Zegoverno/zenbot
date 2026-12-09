@@ -11,14 +11,16 @@
   // drag scrolls and a tap clicks. The bar has back, forward, reload (stop while loading), the
   // address (a web address, localhost or words to search), ☆ Favorite and + To read, and the lists
   // (~/.zenbot/browser/lists.json). Keys (for the focused Browser panel): r reload, l address, b/n
-  // back and forward, f favorite, t to read, o the lists.
+  // back and forward, f favorite, t to read, o the lists. Discuss adds only page metadata to the
+  // current chat draft; Point adds the chosen element separately.
   import { onMount } from 'svelte';
   import { commands as registerCommands } from '../keys.svelte.ts';
   import { app, notice } from '../app.svelte.ts';
+  import { chat, keepContext } from '../plugins.svelte.ts';
   import { browserLists, type BrowserItem, type BrowserLists } from '../api.ts';
   import { addBrowserPin, savePinImage } from '../browser-pins.ts';
   import { MAX_PIN_IMAGE, readPin, type Pin } from '../preview.ts';
-  import { decodeFrame, MODIFIER_KEYS, modsOf, shown, wheelPixels } from '../browser.ts';
+  import { decodeFrame, discussContext, MODIFIER_KEYS, modsOf, shown, wheelPixels } from '../browser.ts';
 
   let { destination = '' }: { destination?: string } = $props();
   let pendingDestination = '';
@@ -51,6 +53,9 @@
   const queued = $derived(lists.toread.some((i) => i.url === page.url));
   const listable = $derived(/^https?:\/\//.test(page.url));
 
+  const pageContext = $derived(discussContext(page.url, page.title));
+  const canDiscuss = $derived(!!app.session && status === 'ready' && !page.loading && !!pageContext);
+
   // Follow the page's address unless the owner is typing one.
   $effect(() => {
     const u = shown(page.url);
@@ -79,6 +84,13 @@
   function togglePoint() {
     pointing = !pointing;
     if (pointing) sink?.blur();
+  }
+
+  function discussPage() {
+    if (!canDiscuss || !pageContext) return;
+    keepContext(app.session, 'Web page', pageContext);
+    notice(app.narrow ? 'Page attached. Go back to the chat to write your comment.' : 'Page attached to your draft.');
+    if (!app.narrow) chat.focus?.();
   }
 
   function inspect(e: PointerEvent) {
@@ -183,7 +195,7 @@
       if (canvas && ws === sock && n >= drawn) {
         if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
         if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
-        canvas.getContext('2d')?.drawImage(bitmap, 0, 0);
+        canvas.getContext('2d', { alpha: false, desynchronized: true })?.drawImage(bitmap, 0, 0);
         frameSize = { w, h };
         canvas.dataset.frames = String(n);
         drawn = n;
@@ -250,7 +262,7 @@
   };
   const BUTTON = [1, 2, 3]; // DOM left, middle, right → the server's
   let lastMove = 0;
-  let touch: { id: number; x: number; y: number; moved: boolean } | null = null;
+  let touch: number | null = null;
 
   function pdown(e: PointerEvent) {
     if (!frameSize.w) return;
@@ -262,8 +274,10 @@
       return;
     }
     if (e.pointerType !== 'mouse') {
+      if (touch !== null) return;
       touching = true;
-      touch = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+      touch = e.pointerId;
+      send({ type: 'touch', kind: 'start', ...point(e) });
       canvas!.setPointerCapture(e.pointerId);
       return;
     }
@@ -276,20 +290,13 @@
   function pmove(e: PointerEvent) {
     if (pointing) return;
     if (e.pointerType !== 'mouse') {
-      if (!touch || touch.id !== e.pointerId) return;
-      const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
-      if (!touch.moved && Math.hypot(dx, dy) < 8) return;
-      touch.moved = true;
-      // A finger drags the page: the wheel goes the other way.
-      send({ type: 'wheel', ...point({ clientX: touch.x, clientY: touch.y }), dx: -dx, dy: -dy });
-      touch.x = e.clientX;
-      touch.y = e.clientY;
+      if (touch === e.pointerId) send({ type: 'touch', kind: 'move', ...point(e) });
       return;
     }
     const now = performance.now();
     if (now - lastMove < 30) return;
     lastMove = now;
-    send({ type: 'mouse', kind: 'move', ...point(e), button: e.buttons & 1 ? 0 : e.buttons & 2 ? 2 : e.buttons & 4 ? 1 : 0, buttons: e.buttons, mods: modsOf(e) });
+    send({ type: 'mouse', kind: 'move', ...point(e), button: e.buttons & 1 ? 1 : e.buttons & 2 ? 3 : e.buttons & 4 ? 2 : 0, buttons: e.buttons, mods: modsOf(e) });
   }
   function pup(e: PointerEvent) {
     if (pointing) {
@@ -298,13 +305,10 @@
       return;
     }
     if (e.pointerType !== 'mouse') {
-      if (touch?.id === e.pointerId && !touch.moved) {
-        const p = point(e);
-        send({ type: 'mouse', kind: 'move', ...p, button: 0, buttons: 0 });
-        send({ type: 'mouse', kind: 'down', ...p, button: 1, buttons: 1, clicks: 1 });
-        send({ type: 'mouse', kind: 'up', ...p, button: 1, buttons: 0, clicks: 1 });
+      if (touch === e.pointerId) {
+        send({ type: 'touch', kind: 'end' });
+        touch = null;
       }
-      touch = null;
       return;
     }
     send({ type: 'mouse', kind: 'up', ...point(e), button: BUTTON[e.button] ?? 0, buttons: e.buttons, clicks: e.detail || 1, mods: modsOf(e) });
@@ -355,6 +359,7 @@
     { id: 'browser-lists', title: 'Favorites and To read', icon: 'files', key: 'o', ring: 4, run: () => { menu = !menu; if (menu) void loadLists(); } },
     { id: 'browser-back', title: 'Back', icon: 'prev', key: 'b', ring: 5, enabled: () => page.back, run: () => nav('back') },
     { id: 'browser-point', title: pointing ? 'Stop pointing' : 'Point at an element', icon: 'hand', key: 'p', enabled: () => listable && status === 'ready' && !!drawn, run: togglePoint },
+    { id: 'browser-discuss', title: 'Discuss page', icon: 'chat', enabled: () => canDiscuss, run: discussPage },
     { id: 'browser-forward', title: 'Forward', icon: 'next', key: 'n', enabled: () => page.forward, run: () => nav('forward') },
   ]);
 
@@ -408,6 +413,7 @@
     <input class="br-addr" bind:this={addr} bind:value={address} onfocus={() => (editing = true)} onblur={() => { editing = false; address = shown(page.url); }} onkeydown={(e) => { if (e.key === 'Escape') (e.currentTarget as HTMLInputElement).blur(); }} placeholder="Search or type a web address" aria-label="browser address" title={page.title} spellcheck="false" autocapitalize="off" autocomplete="off" />
     <button type="submit" class="dim">Go</button>
     <button type="button" class="br-point" class:on={pointing} aria-pressed={pointing} onclick={togglePoint} disabled={!listable || status !== 'ready' || !drawn} title="Pick an element without clicking the page (p)">Point</button>
+    <button type="button" class="br-discuss" onclick={discussPage} disabled={!canDiscuss} aria-label="Discuss page" title={app.session ? 'Discuss page: attach its link to the chat draft' : 'Open a chat to discuss this page'}>Discuss</button>
     <button type="button" class="br-star" class:on={favorite} onclick={() => toggle('favorites')} disabled={!listable} aria-pressed={favorite} aria-label="favorite" title={favorite ? 'In Favorites: remove (f)' : 'Add to Favorites (f)'}>{favorite ? '★' : '☆'}</button>
     <button type="button" class="br-read" class:on={queued} onclick={() => toggle('toread')} disabled={!listable} aria-pressed={queued} title={queued ? 'In To read: remove (t)' : 'Add to To read (t)'}>{queued ? '✓ To read' : '+ To read'}</button>
     <button type="button" class="br-lists" class:on={menu} onclick={() => { menu = !menu; if (menu) void loadLists(); }} aria-expanded={menu} aria-label="lists" title="Favorites and To read (o)">Lists ▾</button>
@@ -430,7 +436,7 @@
         onpointerdown={pdown}
         onpointermove={pmove}
         onpointerup={pup}
-        onpointercancel={() => { touch = null; gesture = null; }}
+        onpointercancel={(e) => { if (touch === e.pointerId) { send({ type: 'touch', kind: 'cancel' }); touch = null; } gesture = null; }}
         onwheel={wheel}
         oncontextmenu={(e) => e.preventDefault()}
       ></canvas>
@@ -472,7 +478,7 @@
   .br-addr { flex: 1; min-width: 6em; font: inherit; font-family: var(--mono); font-size: 12.5px; padding: 3px 8px; border: 1px solid var(--faint); border-radius: 6px; background: var(--paper); color: var(--ink); }
   .br-star { font-size: 16px; line-height: 1; padding: 0 4px; color: var(--dim); }
   .br-star.on { color: var(--accent); }
-  .br-read, .br-lists, .br-point { padding: 2px 10px; border-radius: 6px; border: 1px solid var(--faint); color: var(--dim); white-space: nowrap; flex: none; }
+  .br-read, .br-lists, .br-point, .br-discuss { padding: 2px 10px; border-radius: 6px; border: 1px solid var(--faint); color: var(--dim); white-space: nowrap; flex: none; }
   .br-read.on, .br-point.on { color: var(--paper); background: var(--accent); border-color: var(--accent); }
   .br-lists.on { background: color-mix(in srgb, var(--faint) 45%, transparent); }
   .br-box { position: relative; flex: 1; min-height: 0; overflow: hidden; background: color-mix(in srgb, var(--faint) 25%, transparent); }
