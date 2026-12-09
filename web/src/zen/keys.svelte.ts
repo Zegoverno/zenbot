@@ -225,7 +225,7 @@ export function toggleSide() {
 
 export const GOTO: Record<string, [string, string]> = {
   h: ['home', 'Home'], s: ['sessions', 'Sessions'], f: ['files', 'Files'], t: ['tasks', 'Tasks'],
-  r: ['routines', 'Routines'], a: ['agents', 'Agents'], m: ['games', 'Games'], p: ['preview', 'Preview'], b: ['browser', 'Browser'],
+  r: ['routines', 'Routines'], a: ['agents', 'Agents'], m: ['games', 'Games'], p: ['preview', 'Local servers'], b: ['browser', 'Browser'],
 };
 let gotoTimer: ReturnType<typeof setTimeout> | undefined;
 function armGoto() {

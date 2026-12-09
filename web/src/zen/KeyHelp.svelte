@@ -8,7 +8,7 @@
 
   const FIXED_ROWS: [string, string][] = [
     ['Ctrl+K', 'Command list'], ['Ctrl+.', 'Quick-control ring: then a letter or 1–6'], ['Ctrl+\\', 'Switch focus between panels'],
-    ['Ctrl+Shift+\\', 'Close the side panel, or reopen it'], ['?', 'This list'], ['g, then h s f t r a m p b', 'Go to Home, Sessions, Files, Tasks, Routines, Agents, Games, Preview, Browser'],
+    ['Ctrl+Shift+\\', 'Close the side panel, or reopen it'], ['?', 'This list'], ['g, then h s f t r a m p b', 'Go to Home, Sessions, Files, Tasks, Routines, Agents, Games, Local servers, Browser'],
     ['1–9', 'Pick a tab'], ['Esc', 'Back one level'],
   ];
   const keysOfCmd = (c: ReturnType<typeof active>[number]) => [c.hint, ...[keyOf(c), ...(c.alt ?? [])].filter(Boolean).map((k) => keyLabel(k))].filter(Boolean).join(' · ');

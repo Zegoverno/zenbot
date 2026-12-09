@@ -18,6 +18,10 @@
   import { browserLists, type BrowserItem, type BrowserLists } from '../api.ts';
   import { decodeFrame, MODIFIER_KEYS, modsOf, shown, wheelPixels } from '../browser.ts';
 
+  let { destination = '' }: { destination?: string } = $props();
+  let pendingDestination = '';
+  $effect(() => { pendingDestination = destination; });
+
   type State = { url: string; title: string; loading: boolean; back: boolean; forward: boolean };
   let status = $state<'connecting' | 'ready' | 'offline'>('connecting');
   let page = $state<State>({ url: '', title: '', loading: false, back: false, forward: false });
@@ -146,7 +150,13 @@
         return;
       }
       if (m.type === 'state') page = { url: String(m.url ?? ''), title: String(m.title ?? ''), loading: m.loading === true, back: m.back === true, forward: m.forward === true };
-      else if (m.type === 'status') status = m.state === 'ready' ? 'ready' : m.state === 'offline' ? 'offline' : 'connecting';
+      else if (m.type === 'status') {
+        status = m.state === 'ready' ? 'ready' : m.state === 'offline' ? 'offline' : 'connecting';
+        if (status === 'ready' && pendingDestination) {
+          nav('goto', pendingDestination);
+          pendingDestination = '';
+        }
+      }
       else if (m.type === 'editable' && touching) {
         if (m.on) sink?.focus({ preventScroll: true });
         else sink?.blur();

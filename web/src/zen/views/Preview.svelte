@@ -25,6 +25,10 @@
   import { chat, contexts, dropContext, keepContext } from '../plugins.svelte.ts';
   import { pinsText, previewTarget, readPin, where } from '../preview.ts';
 
+  let { onshare }: { onshare: (url: string) => void } = $props();
+
+  const vmUrl = (port: number) => `http://127.0.0.1:${port}` + (Number(target?.port) === port ? current.slice(`/preview/${port}`.length) : '/');
+
   const KEY = 'zen.preview.url';
   /** The chip's key: unlike a plugin's title, never ends in a plugin's name. */
   const NAME = 'Preview (zen)';
@@ -282,6 +286,7 @@
             <span class="pv-name">{s.name}</span><span class="dim pv-port">:{s.port}</span>
             <span class="dim pv-cmd">{busy[s.port] ?? s.command}</span>
           </button>
+          <button type="button" class="dim pv-act" onclick={() => onshare(vmUrl(s.port))} disabled={!!busy[s.port]} title="Open in Web (shared with the agent)" aria-label="Open {s.name} in Web">Web ↗</button>
           <button type="button" class="dim pv-act" onclick={() => restartApp(s)} disabled={!!busy[s.port]} title="restart" aria-label="restart {s.name}">↻</button>
           <button type="button" class="dim pv-act" onclick={() => stopApp(s)} disabled={!!busy[s.port]} title="stop" aria-label="stop {s.name}">✕</button>
         </li>
@@ -308,7 +313,7 @@
       <option value="desktop">Desktop</option>
     </select>
     <button type="button" class="pv-point" class:on={point} onclick={togglePoint} disabled={!linked} aria-pressed={point} title={linked ? 'click an element in the app to pin it' : 'waiting for the page'}>Point</button>
-    {#if target}<a class="dim" href={current} target="_blank" rel="noopener noreferrer" title="open in a tab">↗</a>{/if}
+    {#if target}<button type="button" class="dim pv-share" onclick={() => onshare(vmUrl(Number(target.port)))} title="Open in Web (shared with the agent)" aria-label="Open current address in Web">Web ↗</button><a class="dim" href={current} target="_blank" rel="noopener noreferrer" title="open in a tab">↗</a>{/if}
   </form>
   {#if target && loadedOnce && !linked}
     <p class="pv-hint dim">Point works on the app's pages (HTML). A blank or broken page? Start the dev server with the base <code>/preview/{target.port}/</code> (Vite: <code>--base /preview/{target.port}/</code>).</p>
@@ -342,6 +347,8 @@
   .pv { height: 100%; display: flex; flex-direction: column; min-height: 0; }
   .pv-bar { display: flex; gap: 6px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--faint); flex: none; font-size: 13px; }
   .pv-addr { flex: 1; min-width: 6em; font: inherit; font-family: var(--mono); font-size: 12.5px; padding: 3px 8px; border: 1px solid var(--faint); border-radius: 6px; background: var(--paper); color: var(--ink); }
+  .pv-share { white-space: nowrap; }
+  @media (max-width: 600px) { .pv-bar { flex-wrap: wrap; } }
   .pv-bar select { font: inherit; background: var(--paper); color: var(--ink); border: 1px solid var(--faint); border-radius: 6px; padding: 2px 4px; }
   .pv-point { padding: 2px 10px; border-radius: 6px; border: 1px solid var(--faint); color: var(--dim); }
   .pv-point.on { color: var(--paper); background: var(--accent); border-color: var(--accent); }
