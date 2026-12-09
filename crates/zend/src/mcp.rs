@@ -82,8 +82,10 @@ use uuid::Uuid;
 use crate::tools;
 
 mod auth;
+mod connectors;
 mod login;
 
+pub(crate) use connectors::{api_add, api_call, api_detail, api_list, api_remove, api_resource, api_set_tool};
 pub(crate) use login::{finish as login_finish, start as login_start};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +112,9 @@ pub struct ToolEntry {
     pub schema: Value,
     /// The tool's `_meta` (MCP Apps: `ui.resourceUri`, `ui.visibility`).
     pub meta: Value,
+    /// The tool's `annotations` (`readOnlyHint`, `destructiveHint`, …) with its `title`: what the
+    /// Connectors screen shows and what a new server's default switches follow.
+    pub annotations: Value,
 }
 
 impl ToolEntry {
@@ -581,7 +586,15 @@ fn pick(own: Option<&Registry>, global: &Registry, who: &crate::agents::Agent) -
 
 impl Server {
     /// The live connection and the tools, connecting (or listing the tools again) when needed.
+    /// The connection and the tools the owner left on (Connectors' switches, `connectors.rs`):
+    /// what agents and apps see.
     async fn ensure(&self) -> Result<(Arc<Conn>, Vec<ToolEntry>)> {
+        let (conn, tools) = self.ensure_all().await?;
+        Ok((conn, connectors::switched(self, tools)))
+    }
+
+    /// The connection and every tool the server lists, switched off or not.
+    async fn ensure_all(&self) -> Result<(Arc<Conn>, Vec<ToolEntry>)> {
         let mut st = self.state.lock().await;
         if let Some(conn) = st.conn.clone().filter(|c| c.usable()) {
             if !conn.stale() {
@@ -738,6 +751,7 @@ impl Server {
                 description: t["description"].as_str().unwrap_or("").to_string(),
                 schema: t["inputSchema"].clone(),
                 meta: t["_meta"].clone(),
+                annotations: connectors::annotations(&t),
             });
         }
         Ok(tools)
@@ -875,6 +889,8 @@ fn service_entries(cfg: &ServerConfig, capabilities: &Value) -> Vec<ToolEntry> {
         server: cfg.name.clone(), name: name.into(), description: description.into(),
         schema: json!({"type":"object", "properties":properties, "required":required}),
         meta: Value::Null,
+        // Reading resources and prompts changes nothing.
+        annotations: json!({"readOnlyHint": true}),
     }).collect()
 }
 
@@ -1047,7 +1063,15 @@ async fn call(app: &crate::AppState, session: Uuid, full: &str, args: &Value, wh
         }
     }
     let is_error = result["isError"] == true;
-    let ui = if is_error { None } else { server.cfg.plugin.as_ref().and_then(|p| ui_card(&p.name, &t, &args, &result)) };
+    let ui = if is_error {
+        None
+    } else if let Some(p) = &server.cfg.plugin {
+        ui_card(&p.name, &t, &args, &result)
+    } else if server.agent.is_none() {
+        remote_ui_card(&server.cfg.name, &t, &args, &result)
+    } else {
+        None
+    };
     Ok(tools::ToolOutput { content: text, is_error, content_blocks, saved_outputs, ui })
 }
 
@@ -1061,21 +1085,41 @@ const UI_RESULT_MAX: usize = 128 * 1024;
 /// call (`_meta.ui.visibility` absent or listing `model`). Strings are masked; a result over
 /// `UI_RESULT_MAX` loses its text (the model has it), and one still over it opens no UI.
 fn ui_card(plugin: &str, t: &ToolEntry, args: &Value, result: &Value) -> Option<Value> {
-    let declared = |m: &Value| m["ui"]["resourceUri"].as_str().or_else(|| m["ui/resourceUri"].as_str()).map(String::from);
-    let uri = declared(&t.meta).or_else(|| declared(&result["_meta"]))?;
-    if !uri.starts_with(&format!("ui://{plugin}/")) || uri.len() > 512 { return None; }
+    let uri = declared_ui(&t.meta).or_else(|| declared_ui(&result["_meta"]))?;
+    if !uri.starts_with(&format!("ui://{plugin}/")) { return None; }
+    app_card("plugin", plugin, uri, t, args, result)
+}
+
+/// The same for a connector's tool (connectors.rs): any `ui://` URI, but only the one the *tool*
+/// declares (never one the result names), which is also the only one `api_resource` will read.
+/// The card names its `server`.
+fn remote_ui_card(server: &str, t: &ToolEntry, args: &Value, result: &Value) -> Option<Value> {
+    let uri = declared_ui(&t.meta)?;
+    if !uri.starts_with("ui://") { return None; }
+    app_card("server", server, uri, t, args, result)
+}
+
+fn declared_ui(m: &Value) -> Option<String> {
+    m["ui"]["resourceUri"].as_str().or_else(|| m["ui/resourceUri"].as_str()).map(String::from)
+}
+
+fn app_card(key: &str, owner: &str, uri: String, t: &ToolEntry, args: &Value, result: &Value) -> Option<Value> {
+    if uri.len() > 512 { return None; }
     if t.meta["ui"]["visibility"].as_array().is_some_and(|v| !v.iter().any(|x| x == "model")) { return None; }
     let text: Vec<Value> = result["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "text").cloned().collect();
-    let mut card = json!({
-        "plugin": plugin, "tool": t.name, "uri": uri, "arguments": args,
-        "result": { "content": text, "structuredContent": result["structuredContent"], "_meta": result["_meta"] },
-    });
+    // A field the result doesn't have is left out, never `null`: an app's own SDK rejects a
+    // `tool-result` whose `structuredContent` or `_meta` is null (the real Excalidraw app did).
+    let mut shown = json!({ "content": text });
+    for field in ["structuredContent", "_meta"] {
+        if !result[field].is_null() { shown[field] = result[field].clone(); }
+    }
+    let mut card = json!({ key: owner, "tool": t.name, "uri": uri, "arguments": args, "result": shown });
     mask_strings(&mut card);
     if card.to_string().len() > UI_RESULT_MAX {
         card["result"].as_object_mut()?.remove("content");
     }
     if card.to_string().len() > UI_RESULT_MAX {
-        tracing::warn!("plugin `{plugin}` tool `{}`: UI result over {UI_RESULT_MAX} bytes; not drawn inline", t.name);
+        tracing::warn!("`{owner}` tool `{}`: UI result over {UI_RESULT_MAX} bytes; not drawn inline", t.name);
         return None;
     }
     Some(card)
@@ -1213,7 +1257,7 @@ mod tests {
     use super::*;
 
     fn entry(meta: Value) -> ToolEntry {
-        ToolEntry { server: "plugin-fit".into(), name: "today".into(), description: String::new(), schema: json!({}), meta }
+        ToolEntry { server: "plugin-fit".into(), name: "today".into(), description: String::new(), schema: json!({}), meta, annotations: Value::Null }
     }
 
     #[test]
@@ -1246,6 +1290,26 @@ mod tests {
         assert!(card["result"].get("content").is_none());
         let huge = json!({ "structuredContent": { "n": "z".repeat(UI_RESULT_MAX) } });
         assert!(ui_card("fit", &t, &json!({}), &huge).is_none());
+    }
+
+    #[test]
+    fn a_connectors_app_is_the_one_its_tool_declares() {
+        let result = json!({ "content": [{ "type": "text", "text": "x" }], "structuredContent": { "n": 1 } });
+        let mut t = entry(json!({ "ui": { "resourceUri": "ui://weather/app.html" } }));
+        t.server = "weather".into();
+        let card = remote_ui_card("weather", &t, &json!({ "city": "SP" }), &result).expect("a card");
+        assert_eq!((card["server"].as_str(), card["uri"].as_str()), (Some("weather"), Some("ui://weather/app.html")));
+        assert!(card.get("plugin").is_none(), "it isn't a plugin's");
+        assert!(card["result"].get("_meta").is_none(), "a result without _meta has none, not null (apps' SDKs reject null)");
+        let bare = json!({ "content": [{ "type": "text", "text": "x" }] });
+        let card = remote_ui_card("weather", &t, &json!({}), &bare).expect("a card");
+        assert!(card["result"].get("structuredContent").is_none() && card["result"].get("_meta").is_none());
+        // A URI only the result names is not drawn: api_resource would refuse it.
+        let by_result = json!({ "content": [], "_meta": { "ui": { "resourceUri": "ui://weather/other.html" } } });
+        assert!(remote_ui_card("weather", &entry(json!(null)), &json!({}), &by_result).is_none());
+        // Only ui://, and not a tool made for the app alone.
+        assert!(remote_ui_card("weather", &entry(json!({ "ui": { "resourceUri": "https://evil.example/x" } })), &json!({}), &result).is_none());
+        assert!(remote_ui_card("weather", &entry(json!({ "ui": { "resourceUri": "ui://w/a", "visibility": ["app"] } })), &json!({}), &result).is_none());
     }
 
     use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitationAction, InputRequest, InputRequests, InputRequiredResult, ListToolsResult, ServerCapabilities, ServerConfig, Tool};
@@ -1563,7 +1627,7 @@ mod tests {
 
     #[test]
     fn tools_rank_by_name_then_description_and_args_are_checked() {
-        let t = |server: &str, name: &str, d: &str| ToolEntry { server: server.into(), name: name.into(), description: d.into(), schema: json!({}), meta: Value::Null };
+        let t = |server: &str, name: &str, d: &str| ToolEntry { server: server.into(), name: name.into(), description: d.into(), schema: json!({}), meta: Value::Null, annotations: Value::Null };
         let all = vec![t("cal", "list_events", "List calendar events"), t("mail", "send_email", "Send an email"), t("mail", "search", "Search email by sender")];
         let r = rank(&all, "send email", 5);
         assert_eq!(r[0].full(), "mail_send_email");

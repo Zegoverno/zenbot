@@ -88,15 +88,19 @@ export function resultOf(m: Message): Result {
   return { lines, error: m.isError === true, ...(ui ? { ui } : {}) };
 }
 
-/** The MCP App on a tool-result message, if it is well formed and names its own plugin's `ui://`. */
+/** The MCP App on a tool-result message, if it is well formed: a plugin's own `ui://<plugin>/…`, or a
+ * connector's `ui://…` (the kernel only draws the one its tool declares, and only reads that one). */
 export function appCardOf(v: unknown): AppCard | null {
   const c = v as Partial<AppCard> | null | undefined;
   if (!c || typeof c !== 'object') return null;
-  const { plugin, tool, uri, result } = c;
-  if (typeof plugin !== 'string' || typeof tool !== 'string' || typeof uri !== 'string' || !uri.startsWith(`ui://${plugin}/`)) return null;
+  const { plugin, server, tool, uri, result } = c;
+  if (typeof tool !== 'string' || typeof uri !== 'string' || uri.length > 512) return null;
+  const name = typeof plugin === 'string' ? plugin : server;
+  if (typeof name !== 'string' || (plugin !== undefined) === (server !== undefined)) return null;
+  if (typeof plugin === 'string' ? !uri.startsWith(`ui://${plugin}/`) : !uri.startsWith('ui://') || !/^[A-Za-z0-9_-]{1,40}$/.test(name)) return null;
   if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
   const args = c.arguments && typeof c.arguments === 'object' && !Array.isArray(c.arguments) ? c.arguments : {};
-  return { plugin, tool, uri, arguments: args, result: result as ToolResult };
+  return { ...(typeof plugin === 'string' ? { plugin } : { server: name }), tool, uri, arguments: args, result: result as ToolResult };
 }
 
 /** Tokens of one model call (cache reads and writes included). */

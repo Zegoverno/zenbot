@@ -13,10 +13,12 @@
   "license": "MIT",
   "dependencies": {
     "@lezer/markdown": "^1.8.1",
-    "@modelcontextprotocol/ext-apps": "^1.7.5",
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/client": "^2.0.0",
+    "@modelcontextprotocol/core": "^2.0.0",
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
     "katex": "^0.19.1",
-    "svelte": "^5.57.3"
+    "svelte": "^5.57.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.1",

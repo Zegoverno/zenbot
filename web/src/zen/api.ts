@@ -224,8 +224,9 @@ export interface MarketEntry {
 export type Install = { needs_approval: true; permissions: string[] } | Plugin;
 /** An MCP `CallToolResult`. */
 export interface ToolResult { content?: { type: string; text?: string }[]; structuredContent?: Record<string, unknown>; isError?: boolean; _meta?: Record<string, unknown>; [k: string]: unknown }
-/** The MCP App an agent's tool call opened: drawn inline in the chat, where the call is. */
-export interface AppCard { plugin: string; tool: string; uri: string; arguments: Record<string, unknown>; result: ToolResult }
+/** The MCP App an agent's tool call opened: drawn inline in the chat, where the call is. It is a
+ * plugin's (`plugin`) or a connector's (`server`), never both. */
+export interface AppCard { plugin?: string; server?: string; tool: string; uri: string; arguments: Record<string, unknown>; result: ToolResult }
 export interface UiResource { uri: string; mimeType?: string; text: string; _meta?: { ui?: { csp?: Csp; permissions?: Record<string, object> } } }
 export interface Csp { connectDomains?: string[]; resourceDomains?: string[]; frameDomains?: string[]; baseUriDomains?: string[] }
 
@@ -247,6 +248,23 @@ export const pluginApi = {
     call<UiResource>('GET', `/api/zen/plugins/${enc(name)}/resource?uri=${enc(uri)}${v ? `&v=${enc(v)}` : ''}`),
   call: (name: string, tool: string, args: Record<string, unknown>, session?: string | null) =>
     call<ToolResult>('POST', `/api/zen/plugins/${enc(name)}/call`, { tool, arguments: args, ...(session ? { session } : {}) }),
+};
+
+/** A connector (a remote MCP server of `mcp.json`) as the list shows it. */
+export interface Connector { name: string; kind: 'url' | 'command'; url: string | null; managed: boolean; login: string | null; protocol: string | null; tools: number | null; tools_on: number | null; error: string | null }
+export interface ConnectorTool { name: string; title?: string; description: string; read_only: boolean; destructive: boolean; on: boolean; set: boolean; app: string | null; app_only: boolean }
+export interface ConnectorDetail { name: string; tools: ConnectorTool[]; protocol?: string; prompts?: boolean; resources?: boolean; login: string | null; error: string | null }
+
+export const mcpApi = {
+  list: () => call<{ servers: Connector[]; switches_damaged: boolean }>('GET', '/api/zen/mcp/servers'),
+  detail: (name: string) => call<ConnectorDetail>('GET', `/api/zen/mcp/servers/${enc(name)}`),
+  add: (url: string, name?: string) => call<{ name: string }>('POST', '/api/zen/mcp/servers', { url, ...(name ? { name } : {}) }),
+  remove: (name: string) => call<{ removed: string }>('DELETE', `/api/zen/mcp/servers/${enc(name)}`),
+  setTool: (name: string, tool: string, on: boolean) => call<{ on: boolean }>('PUT', `/api/zen/mcp/servers/${enc(name)}/tools/${enc(tool)}`, { on }),
+  /** An app's HTML: only a `ui://` URI that one of the connector's tools declares. */
+  resource: (name: string, uri: string) => call<UiResource>('GET', `/api/zen/mcp/servers/${enc(name)}/resource?uri=${enc(uri)}`),
+  call: (name: string, tool: string, args: Record<string, unknown>, session?: string | null) =>
+    call<ToolResult>('POST', `/api/zen/mcp/servers/${enc(name)}/call`, { tool, arguments: args, ...(session ? { session } : {}) }),
 };
 
 export const zen = {

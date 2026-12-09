@@ -69,6 +69,13 @@ describe('an agent tool result with an MCP App', () => {
       expect(M.resultOf(message({ ui: bad })).ui, JSON.stringify(bad)).toBeUndefined();
     }
   });
+  it('keeps a connector\'s app: any ui://, named by its server and never also a plugin', () => {
+    const remote = { server: 'weather', tool: 'forecast', uri: 'ui://weather/app.html', arguments: {}, result: { structuredContent: { a: 1 } } };
+    expect(M.resultOf(message({ ui: remote })).ui).toEqual(remote);
+    for (const bad of [{ ...remote, uri: 'https://x.test/app' }, { ...remote, server: '../x' }, { ...remote, server: 3 }, { ...remote, plugin: 'fit' }, { ...remote, uri: 'ui://' + 'a'.repeat(600) }]) {
+      expect(M.resultOf(message({ ui: bad })).ui, JSON.stringify(bad)).toBeUndefined();
+    }
+  });
   it('shows no app for a failed call', () => {
     expect(M.resultOf(message({ ui, isError: true })).ui).toBeUndefined();
   });

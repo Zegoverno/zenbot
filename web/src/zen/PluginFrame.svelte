@@ -20,33 +20,43 @@
   // this pane is the focused one); the host sends `zen/command {id}` when one runs and
   // `zen/focus {focused}` when the pane gains or loses the keyboard (it then focuses the iframe).
   // All of it is checked in frame.ts and shown as text only.
+  // A connector's app (`server` instead of `plugin`, ADR 0004): any MCP server's `ui://` view, through
+  // the same bridge and the same frame, with less trust: its HTML and tool calls go through
+  // `/api/mcp/servers/<name>/…` (the kernel reads only a URI one of its tools that is on declares, and
+  // calls only a tool that is on and meant for apps); it gets no `zen` host context (no file path, no
+  // routines), no `zen/commands`, `zen/key` or `zen://` links (so no vault files, tasks or panes);
+  // `openLink` is http(s) only. Its messages and context stay drafts and chips the owner sees.
   // Slot `chat` (McpAppCard.svelte): an agent's tool call opened it inline in the conversation. It gets
   // the call's input and result, reports its height through `onsize`, never takes the chat box's
   // keyboard and adds no commands (several cards may sit in one chat).
   import { onMount } from 'svelte';
   import { AppBridge, PostMessageTransport, type McpUiHostContext } from '@modelcontextprotocol/ext-apps/app-bridge';
-  import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-  import { pluginApi, type ToolResult } from './api.ts';
+  import type { CallToolResult } from '@modelcontextprotocol/client';
+  import { mcpApi, pluginApi, type ToolResult } from './api.ts';
   import { app, openFile, closeFile, setView, openSession, notice, textField, type Pane } from './app.svelte.ts';
   import { chat, contextImages, keepContextSaving, resultText, uiResource } from './plugins.svelte.ts';
-  import { CHAT_MAX_HEIGHT, SANDBOX, validCommands, validKeyEvent, webLink, withCsp, zenNavigation } from './frame.ts';
+  import { CHAT_MAX_HEIGHT, SANDBOX, plainResult, validCommands, validKeyEvent, webLink, withCsp, zenNavigation } from './frame.ts';
   import { routines as jobs } from './views/routinestore.svelte.ts';
   import { dispatch, focused, focusPane, register, ui as keys, unregister, type PanelKind } from './keys.svelte.ts';
 
   let {
-    plugin,
+    plugin = '',
+    server,
     ui,
     pane,
     path = null,
     mode = 'read',
     slot,
-    title = plugin,
+    title = server ?? plugin,
     input,
     result,
     scope,
     onsize,
   }: {
-    plugin: string;
+    /** The plugin whose view this is (its own tools, commands and routines)… */
+    plugin?: string;
+    /** …or the connector whose app it is. */
+    server?: string;
     ui: string;
     pane: Pane;
     /** The vault-relative file it shows (openers), or null. */
@@ -62,6 +72,9 @@
     /** A chat card (`slot` chat): called with the height the app asks for (`ui/notifications/size-changed`). */
     onsize?: (height: number) => void;
   } = $props();
+  const remote = $derived(server !== undefined);
+  /** Who it is attributed to: the plugin or the connector. */
+  const owner = $derived(server ?? plugin);
   const where = $derived<PanelKind>(scope ?? (slot === 'chat' ? 'chat' : slot === 'widget' ? 'home' : slot === 'game' ? 'games' : slot === 'opener' ? (mode === 'edit' ? 'files-writer' : 'files-reader') : 'plugin'));
 
   let frame: HTMLIFrameElement | undefined = $state();
@@ -112,7 +125,7 @@
       platform: 'web',
       locale: navigator.language,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      zen: { pane: slot === 'chat' ? 'chat' : pane === 'home' ? 'board' : 'side', path, mode, slot, phone, headingFont: getComputedStyle(document.documentElement).getPropertyValue('--serif').trim(), routines: ownRoutines() },
+      ...(remote ? {} : { zen: { pane: slot === 'chat' ? 'chat' : pane === 'home' ? 'board' : 'side', path, mode, slot, phone, headingFont: getComputedStyle(document.documentElement).getPropertyValue('--serif').trim(), routines: ownRoutines() } }),
     };
   }
 
@@ -183,7 +196,7 @@
     darkQuery.addEventListener('change', theme);
     (async () => {
       try {
-        const res = await uiResource(plugin, ui);
+        const res = server !== undefined ? await mcpApi.resource(server, ui) : await uiResource(plugin, ui);
         if (gone || !frame?.contentWindow) return;
         const csp = res._meta?.ui?.csp;
         const b = new AppBridge(
@@ -194,13 +207,13 @@
         );
         b.oncalltool = async (p) => {
           try {
-            return (await pluginApi.call(plugin, p.name, p.arguments ?? {}, session())) as CallToolResult;
+            return ((server !== undefined ? await mcpApi.call(server, p.name, p.arguments ?? {}, session()) : await pluginApi.call(plugin, p.name, p.arguments ?? {}, session()))) as CallToolResult;
           } catch (e) {
             return { content: [{ type: 'text', text: (e as Error).message }], isError: true };
           }
         };
         b.onopenlink = async ({ url }) => {
-          const nav = zenNavigation(url);
+          const nav = remote ? null : zenNavigation(url);
           if (nav?.action === 'close') {
             closeFile(pane);
             setView(pane, 'files');
@@ -237,7 +250,7 @@
             openSession('new', 'zenbot');
             return {};
           }
-          if (text && chat.queue?.(plugin, text)) return {};
+          if (text && chat.queue?.(owner, text)) return {};
           notice(chat.queue ? `${title}: draft could not be queued (empty, read-only, or queue full)` : `${title} wants to write in the chat: open a session first`);
           return { isError: true };
         };
@@ -249,9 +262,10 @@
         b.onsizechange = ({ height }) => {
           if (slot === 'chat' && typeof height === 'number' && Number.isFinite(height) && height > 0) onsize?.(height);
         };
-        b.onloggingmessage = (m) => console.debug(`[${plugin}]`, m.level, m.data);
+        b.onloggingmessage = (m) => console.debug(`[${owner}]`, m.level, m.data);
         b.fallbackNotificationHandler = async (n) => {
           // A Home card doesn't add to Home's commands (several cards would crowd them).
+          if (remote) return;
           if (n.method === 'zen/commands') { if (slot !== 'widget' && slot !== 'chat') setCommands(n.params); }
           else if (n.method === 'zen/key') forwardKey(n.params);
         };
@@ -259,7 +273,7 @@
           ready = true;
           // Plain copies: postMessage can't clone the page's reactive state.
           if (input) void b.sendToolInput({ arguments: $state.snapshot(input) });
-          if (result) void b.sendToolResult($state.snapshot(result) as CallToolResult);
+          if (result) void b.sendToolResult(plainResult($state.snapshot(result)) as CallToolResult);
         };
         await b.connect(new PostMessageTransport(frame.contentWindow, frame.contentWindow));
         if (gone) return void b.close();
@@ -291,7 +305,7 @@
 
 <div class="pframe">
   {#if error}<p class="dim err">{title}: {error}</p>{/if}
-  <iframe bind:this={frame} {title} sandbox={SANDBOX} referrerpolicy="no-referrer" data-plugin={plugin}></iframe>
+  <iframe bind:this={frame} {title} sandbox={SANDBOX} referrerpolicy="no-referrer" data-plugin={remote ? undefined : plugin} data-server={server}></iframe>
 </div>
 
 <style>

@@ -1,6 +1,6 @@
 <script lang="ts">
   // Settings: You (name, USER.md), Appearance (this browser's theme), Models (engines' sign-in, the
-  // default model and effort for new chats), Connections (MCP servers), Plugins (installed ones:
+  // default model and effort for new chats), Connectors (remote MCP servers: add, sign in, tool switches), Plugins (installed ones:
   // on/off, AI, updates, remove, default openers; the marketplace with installs that show what a
   // plugin needs before anything is installed), Memory and Updates (version, release notes, the
   // upgrade). Adding things (a connection, a routine) opens a chat with zenbot, which knows how.
@@ -11,6 +11,7 @@
   import { me, setName, patchPrefs, models, modelOf, loadModels, agents, EFFORT } from '../live.svelte.ts';
   import { loadPlugins, permissionWords, plugins as host } from '../plugins.svelte.ts';
   import { app, notice } from '../app.svelte.ts';
+  import Connectors from './Connectors.svelte';
   let { theme, setTheme, ask, openFile }: { theme: 'auto' | 'light' | 'dark'; setTheme: (t: 'auto' | 'light' | 'dark') => void; ask: (text: string) => void; openFile?: (path: string, how?: { open?: boolean; edit?: boolean }) => void } = $props();
 
   async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
@@ -53,7 +54,7 @@
   let userUpdated = $state('');
 
   const SECTIONS = [
-    ['you', 'You'], ['appearance', 'Appearance'], ['models', 'Models'], ['connections', 'Connections'],
+    ['you', 'You'], ['appearance', 'Appearance'], ['models', 'Models'], ['connections', 'Connectors'],
     ['plugins', 'Plugins'], ['memory', 'Memory'], ['updates', 'Updates'],
   ] as const;
   type Sec = (typeof SECTIONS)[number][0];
@@ -123,7 +124,6 @@
 
   // ---- Connections (GET /api/mcp: the global servers, sign-in state, problems) ----
   let mcp = $state<{ servers: Record<string, number>; login: Record<string, string>; problems: string[] } | null>(null);
-  const CONNS = $derived(Object.keys(mcp?.servers ?? {}).filter((n) => !n.startsWith('plugin-')).map((name) => ({ name, login: mcp?.login[name] ?? null })));
 
   // ---- Plugins (installed, the marketplace) ----
   const PERM: Record<string, string> = { 'files:read': 'Read your files', 'files:write': 'Write your files', ai: 'Use AI' };
@@ -321,20 +321,14 @@
         <span class="hint">Any chat can still switch model from its message box. Agents with their own model keep it.</span></div>
 
     {:else if sec === 'connections'}
-      <h3>Connections</h3>
-      <p class="lead">Services zenbot can use for you (<code>~/.zenbot/mcp.json</code>). Other agents get only the ones you allow them.</p>
-      <div class="rows">
-        {#each CONNS as c (c.name)}
-          <div class="li"><span class="dot ok"></span>
-            <div class="cm"><b>{c.name}</b><span>{c.login ? `Ready · ${c.login}` : 'Ready'}</span></div>
-          </div>
-        {/each}
-        {#each mcp?.problems ?? [] as pr}
+      <h3>Connectors</h3>
+      <p class="lead">Remote services zenbot can use for you, added by address (<code>~/.zenbot/mcp.json</code>). Open one to sign in and choose its tools; its apps appear in the chat. Other agents get only the ones you allow them.</p>
+      <Connectors />
+      {#if mcp?.problems.length}
+        <div class="rows">{#each mcp.problems as pr}
           <div class="li"><span class="dot error"></span><div class="cm"><b>Problem</b><span>{pr}</span></div></div>
-        {/each}
-        <button class="li add" onclick={() => ask('Connect a new service for me: ')}><span class="plus">+</span><div class="cm"><b>Connect a service</b><span>Opens a chat with zenbot to set it up</span></div></button>
-      </div>
-      <p class="hint">Plugins bring their own tools too; they're under Plugins.</p>
+        {/each}</div>
+      {/if}
 
     {:else if sec === 'plugins'}
       <h3>Plugins</h3>
@@ -450,8 +444,6 @@
   .li { display: flex; align-items: center; gap: 12px; padding: 11px 14px; width: 100%; text-align: left; }
   .li + .li { border-top: 1px solid var(--faint); }
   .li.off .cm { opacity: 0.55; }
-  .li.add:hover { background: var(--soft); }
-  .li.add .plus { width: 10px; color: var(--accent); font-size: 18px; text-align: center; }
   .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--faint); }
   .dot.ok { background: var(--accent); }
   .dot.error { background: var(--bad, #b5543c); }
