@@ -19,23 +19,36 @@
 //! a tool result) and `call_tool` (run it). Every call goes through the kernel: recorded like any
 //! tool call, with a timeout, output capped and secrets masked.
 //!
-//! Calls run at the same time, to one server and to several: a server's lock is held only to
-//! connect, and its tools are looked up from its last listing (listed again when a stdio server
-//! says they changed). A stdio server gets each request written under a stdin lock and a reader
-//! task hands each answer to its call by id; it runs in its own process group, killed whole when
-//! it's dropped. A stdio server gets a clean environment and its own cache folder; status only reads
-//! cached counts. A message from a server (a stdio line, an HTTP body) over 8 MB fails the call.
+//! The protocol is the official Rust SDK's (`rmcp`, docs/adr/0004-native-mcp-client.md); this file is
+//! what is zenbot's around it. A connection starts with `server/discover` and speaks 2026-07-28; a
+//! server that doesn't know it (a JSON-RPC error) gets the `initialize` handshake, where it picks
+//! the revision it speaks (2025-11-25, 2025-06-18, 2025-03-26 or 2024-11-05). The negotiated
+//! revision is kept per server (`status` shows it, the log says it at connect). Transports: stdio
+//! and streamable HTTP; an HTTP request carries the server's `headers` and its OAuth token, which a
+//! 401 refreshes once (`ZenHttp`).
 //!
-//! The client asks for MCP 2025-06-18 and accepts a server that answers 2025-03-26 or 2024-11-05;
-//! it refuses other revisions. Resources and prompts
-//! appear as reserved `zen_` operations through the same three wrappers; server tools may not use
-//! that prefix (such a tool is left out). Structured JSON and validated images survive tool results. HTTP SSE responses are
-//! processed as complete events arrive. Named calls connect only their server; discovery has a
+//! Calls run at the same time, to one server and to several: a server's lock is held only to
+//! connect, and its tools are looked up from its last listing (listed again after a
+//! `notifications/tools/list_changed`). A stdio server runs in its own process group, killed whole
+//! when it's dropped, with a clean environment and its own cache folder; status only reads cached
+//! counts. A message from a server (a stdio line, an HTTP body, an SSE event) over 8 MB fails the
+//! call and the next one starts a new session; a tool list is followed for at most 100 pages
+//! (rmcp's page cap; the old client also refused a repeated cursor, rmcp leaves that to the cap).
+//!
+//! Resources and prompts appear as reserved `zen_` operations through the same three wrappers;
+//! server tools may not use that prefix (such a tool is left out). Structured JSON and validated
+//! images survive tool results. Named calls connect only their server; discovery has a
 //! three-second per-server budget and reports incomplete catalogs instead of hiding delays.
-//! Form elicitation is routed to owner-only pending-request endpoints, with HTTP request context
-//! or one unambiguous active stdio call; ambiguous stdio requests are refused. OAuth refresh uses
-//! owner-provisioned credentials (auth.rs), not an automatic browser login. Sampling, roots,
-//! subscriptions, legacy HTTP+SSE and the newer 2026 protocol lifecycle remain unsupported.
+//! Every call runs under the server's `timeout_s`; while a form waits for the owner the clock stops
+//! and the call may last up to 10 minutes.
+//!
+//! Forms (elicitation) go to owner-only pending-request endpoints (mcp_interaction.rs), both as the
+//! legacy `elicitation/create` request (answered only when exactly one owner-backed call is running
+//! on the connection; ambiguous ones are refused) and as 2026-07-28 MRTR `input_required` rounds
+//! (rmcp runs them in the calling task, so the form belongs to that call). Sampling is answered for
+//! a plugin server with `ai` (plugins.rs `sample`) and refused for anyone else. OAuth refresh uses
+//! owner-provisioned credentials (auth.rs), not an automatic browser login. Roots, subscriptions,
+//! legacy HTTP+SSE, URL-mode elicitation, Tasks and progress remain unsupported (ADR 0004, steps 2-6).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -209,7 +222,7 @@ pub fn parse_config(text: &str) -> (Vec<ServerConfig>, Vec<String>) {
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 
 /// The most pages of a tool list followed before the catalog is withheld rather than truncated.
-const MAX_PAGES: usize = 1000;
+const MAX_PAGES: usize = 100;
 
 /// How a connection starts: `server/discover` for 2026-07-28, and when the server is older (it
 /// answers that with a JSON-RPC error) the `initialize` handshake, where the server picks the
@@ -1331,7 +1344,7 @@ mod tests {
     #[tokio::test]
     async fn an_old_http_server_is_spoken_to_in_2025_06_18_and_a_slow_call_times_out() {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let mut script = std::process::Command::new("python3").arg(old_server_script()).args(["--http", &port.to_string()]).stdin(Stdio::null()).spawn().unwrap();
+        let script = tokio::process::Command::new("python3").arg(old_server_script()).args(["--http", &port.to_string()]).stdin(Stdio::null()).kill_on_drop(true).spawn().unwrap();
         for _ in 0..100 {
             if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break; }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1344,7 +1357,7 @@ mod tests {
         let slow = server.operate(&conn, "tools/call", json!({"name":"slow","arguments":{"seconds":3}}), None).await.unwrap_err();
         assert!(format!("{slow:#}").contains("timed out after 1s"), "{slow:#}");
         assert!(!conn.usable(), "a call that timed out on a server with nothing else running starts it anew");
-        let _ = script.kill();
+        drop(script);
     }
 
     #[tokio::test]

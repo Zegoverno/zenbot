@@ -102,6 +102,10 @@ One list per session, in a fixed order (`agent.rs::specs`):
   `ui://`) and the agent's `call_tool` on it succeeds, the tool-result message on the tape also carries `ui`
   (`{ plugin, tool, uri, arguments, result }`, masked, 128 KiB cap; `mcp.rs` `ui_card`) for clients to draw the
   MCP App inline; the prompt compiler leaves it out.
+  The connections are the official SDK's (`rmcp`, ADR 0004): protocol 2026-07-28 by `server/discover`,
+  older servers by `initialize` (2025-11-25 … 2024-11-05), stdio and streamable HTTP, forms by legacy
+  request or MRTR; the negotiated revision per server is in `GET /mcp` (`protocol`). Roots, subscriptions, legacy
+  HTTP+SSE, URL elicitation and Tasks are not supported yet.
 - Work: `ask` (questions to the owner), `verify` (`agent.rs`: the kernel runs the checks, a fresh
   verifier session judges the rest), `delegate` (`delegate.rs`: subagents in parallel, each optionally in a `role`
   (`roles.rs`, below; with neither a role nor a model, System One may pick one, `role_pick`); on the task's model, else the role's, else the other agent's, else the roles
