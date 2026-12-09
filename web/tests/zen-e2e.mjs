@@ -1396,9 +1396,8 @@ try {
   await page.getByRole('button', { name: 'Use suggestion' }).click();
   assert.equal(await box.inputValue(), 'Thursday, just me');
   await page.setViewportSize({ width: 1300, height: 850 });
-  // Clear with keyboard input and wait for the bound composer state, not just the DOM value.
-  await box.press('ControlOrMeta+a');
-  await box.press('Backspace');
+  // Clear through the input event; the viewport change may still be moving focus.
+  await box.fill('');
   await page.getByRole('button', { name: 'Tab: use suggestion' }).waitFor();
   await page.locator('.opts button', { hasText: 'Friday' }).click();
   await page.locator('.opts button', { hasText: 'The team' }).click();
