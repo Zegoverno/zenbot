@@ -48,6 +48,13 @@ features, settings and security rules; `web/AGENTS.md` how to work on it. It is 
 each view registers its commands for its panel (`src/zen/keys.svelte.ts`: one registry, one key handler,
 one focused panel), and the ring, the Ctrl+K list and `?` all read it; plugin UIs add theirs through
 the `zen/commands` and `zen/key` notifications (PLUGINS.md, "Keys and commands").
+The Browser tab shows a Chromium that runs on the VM as the user unit `zen-browser`
+(`web/server/browser-launch.ts`, DevTools on 127.0.0.1:19222, a private profile in
+`~/.zenbot/browser/profile`): `web/server/browser.ts` attaches over the DevTools protocol to its one
+page, streams the screencast to the panel over the WebSocket `/browser/ws` (`websocket.ts`; login
+header and `Origin` checked) and sends the owner's mouse, keys and address back, so the agent, which
+drives the same browser through Playwright's MCP on that port, sees what the owner sees. Favorites and
+To-read are `~/.zenbot/browser/lists.json`.
 
 ## A turn
 

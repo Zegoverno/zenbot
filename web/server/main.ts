@@ -5,7 +5,9 @@
 // (`events.ts`, `/api/events`), runs zen's kernel commands (`commands.ts`) and takes chat
 // attachments into `~/inbox` (`uploads.ts`), and shows dev servers under `/preview/<port>/` for the
 // Preview tab (`preview.ts`), with its pins' screenshots taken here (`shot.ts`) and its list of
-// dev servers, which can be stopped and restarted (`servers.ts`).
+// dev servers, which can be stopped and restarted (`servers.ts`), and streams the VM browser's page
+// (Chromium on its own DevTools port) to the Browser tab over `/browser/ws`, with that tab's
+// Favorites and To-read lists (`browser.ts`).
 //
 // Security, in layers:
 // - It listens on loopback only; a signing-in proxy in front is the way in.
@@ -22,6 +24,9 @@
 //   servers (processes of this server's user on ports 3000–9999). System services (cgroup
 //   `/system.slice/`), zen's own ports and this server's own unit are never listed or touched:
 //   a port that isn't listed answers 404, and a pid never comes from the client.
+// - The VM browser's socket (`/browser/ws`) needs the same login header and the page's own `Origin`;
+//   its DevTools port (loopback, 19222) is never passed through, and Preview never shows it. Whoever
+//   reaches that socket drives a browser that may be signed in to the owner's sites.
 // - The kernel token is read here for authenticated relays and never sent to the page.
 // - The change stream (`events.ts`) carries only topics and vault-relative paths, and refuses
 //   requests another site started (`Sec-Fetch-Site`, `Origin`).
@@ -42,6 +47,7 @@ import * as uploads from './uploads.ts';
 import * as preview from './preview.ts';
 import * as shot from './shot.ts';
 import * as servers from './servers.ts';
+import * as browser from './browser.ts';
 
 const HOME = os.homedir();
 const ROOT = path.resolve(process.env.ZEN_WEB_ROOT ?? path.join(HOME, '.zenbot/global'));
@@ -53,7 +59,7 @@ const DEV = process.argv.includes('--dev');
 const DIST = path.resolve(import.meta.dirname, '../dist');
 const MAX_BODY = 5 * 1024 * 1024;
 /** Ports Preview never shows or touches: zen's own. `ZEN_WEB_PREVIEW_SYSTEM=1` (tests) also lists system.slice processes. */
-const BLOCKED = [PORT, zen.KERNEL_PORT];
+const BLOCKED = [PORT, zen.KERNEL_PORT, browser.CDP_PORT];
 const SERVERS = { blocked: BLOCKED, includeSystem: process.env.ZEN_WEB_PREVIEW_SYSTEM === '1' };
 const resolvePath = (rel: unknown) => inRoot(ROOT, rel);
 
@@ -152,6 +158,10 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL) {
       const b = (await readBody(req)) as { port?: unknown } | null;
       return send(res, 200, { server: await servers.restart(b?.port, SERVERS) });
     }
+    case 'GET /api/browser/lists':
+      return send(res, 200, await browser.readLists());
+    case 'POST /api/browser/lists':
+      return send(res, 200, await browser.changeLists(await readBody(req)));
     case 'POST /api/upload':
       return send(res, 200, await uploads.save(path.join(home.HOME, 'inbox'), q('name'), req));
     case 'GET /api/commands':
@@ -244,6 +254,7 @@ async function main() {
   // The session sockets, relayed to the kernel; Vite's hot reload handles its own path.
   server.on('upgrade', (req, socket, head) => {
     const authed = !AUTH || Boolean(req.headers[AUTH_HEADER]);
+    if ((req.url ?? '').split('?')[0] === browser.SOCKET) return authed ? browser.upgrade(req, socket, head) : socket.destroy();
     if ((req.url ?? '').startsWith(preview.PREFIX)) return authed ? preview.upgrade(req, socket, head, previewOptions) : socket.destroy();
     if (!zen.relay(req, socket, head, authed) && !DEV) socket.destroy();
   });

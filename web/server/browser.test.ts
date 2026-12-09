@@ -1,0 +1,85 @@
+import { describe, expect, it } from 'vitest';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { changeLists, keyParams, mouseParams, readLists, resolveUrl } from './browser.ts';
+import { acceptKey, frame, parse } from './websocket.ts';
+
+describe('the address bar', () => {
+  it('opens addresses, localhost and searches, and nothing else', () => {
+    expect(resolveUrl('example.com')).toBe('https://example.com/');
+    expect(resolveUrl('  https://example.com/a?b=1 ')).toBe('https://example.com/a?b=1');
+    expect(resolveUrl('docs.rs/serde')).toBe('https://docs.rs/serde');
+    expect(resolveUrl('localhost:5173')).toBe('http://localhost:5173/');
+    expect(resolveUrl('localhost:5173/app?x=1')).toBe('http://localhost:5173/app?x=1');
+    expect(resolveUrl('127.0.0.1:3000')).toBe('http://127.0.0.1:3000/');
+    expect(resolveUrl('godot.local:8060')).toBe('http://godot.local:8060/');
+    expect(resolveUrl('about:blank')).toBe('about:blank');
+    expect(resolveUrl('what is a FIDC')).toBe('https://duckduckgo.com/?q=what+is+a+FIDC');
+    expect(resolveUrl('fidc')).toBe('https://duckduckgo.com/?q=fidc');
+    expect(resolveUrl('a.b c')).toBe('https://duckduckgo.com/?q=a.b+c');
+    for (const bad of ['javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,x', 'chrome://settings', 'view-source:https://a.b', 'ftp://a.b/', '', '   ', 'a\nb.com', 7, null]) {
+      expect(resolveUrl(bad as string), String(bad)).toBeNull();
+    }
+  });
+});
+
+describe('the lists', () => {
+  it('add, dedupe, remove and keep to disk; only web addresses', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'zen-lists-'));
+    expect(await readLists(dir)).toEqual({ favorites: [], toread: [] });
+    await changeLists({ list: 'favorites', action: 'add', url: 'https://example.com/', title: ' Example\n Domain ' }, dir);
+    await changeLists({ list: 'favorites', action: 'add', url: 'https://example.com/', title: 'Example' }, dir);
+    const l = await changeLists({ list: 'toread', action: 'add', url: 'https://a.example/x', title: 'A' }, dir);
+    expect(l.favorites).toHaveLength(1);
+    expect(l.favorites[0]).toMatchObject({ url: 'https://example.com/', title: 'Example' });
+    expect(l.toread[0].added).toMatch(/^\d{4}-\d\d-\d\dT/);
+    expect(JSON.parse(readFileSync(path.join(dir, 'lists.json'), 'utf8')).toread[0].url).toBe('https://a.example/x');
+    expect((await changeLists({ list: 'favorites', action: 'remove', url: 'https://example.com/' }, dir)).favorites).toEqual([]);
+    expect((await readLists(dir)).toread).toHaveLength(1);
+    for (const bad of [{ list: 'x', action: 'add', url: 'https://a.b/' }, { list: 'toread', action: 'add', url: 'javascript:1' }, { list: 'toread', action: 'drop', url: 'https://a.b/' }, null]) {
+      expect(() => changeLists(bad, dir)).toThrow();
+    }
+  });
+});
+
+describe('input', () => {
+  it('types printable keys, raw-presses the rest, and gives editing chords their command', () => {
+    expect(keyParams({ kind: 'down', key: 'a', code: 'KeyA', mods: 0 })).toEqual([{ type: 'keyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 0, text: 'a', unmodifiedText: 'a' }]);
+    expect(keyParams({ kind: 'down', key: 'Enter', code: 'Enter' })[0]).toMatchObject({ type: 'keyDown', text: '\r', windowsVirtualKeyCode: 13 });
+    expect(keyParams({ kind: 'down', key: 'ArrowDown', code: 'ArrowDown' })[0]).toMatchObject({ type: 'rawKeyDown', windowsVirtualKeyCode: 40 });
+    expect(keyParams({ kind: 'down', key: 'a', code: 'KeyA', mods: 2 })[0]).toMatchObject({ type: 'rawKeyDown', commands: ['selectAll'] });
+    expect(keyParams({ kind: 'up', key: 'a', code: 'KeyA' })[0]).toMatchObject({ type: 'keyUp' });
+    expect(keyParams({ kind: 'down', key: '' })).toEqual([]);
+    expect(keyParams({ kind: 'sideways', key: 'a' })).toEqual([]);
+  });
+  it('bounds the mouse', () => {
+    expect(mouseParams({ type: 'mouse', kind: 'down', x: 10, y: 20, button: 0, buttons: 1, clicks: 2 })).toMatchObject({ type: 'mousePressed', button: 'none', clickCount: 2 });
+    expect(mouseParams({ type: 'mouse', kind: 'down', x: 10, y: 20, button: 1, buttons: 1 })).toMatchObject({ button: 'left' });
+    expect(mouseParams({ type: 'wheel', x: 1, y: 2, dx: 0, dy: 99999 })).toMatchObject({ type: 'mouseWheel', deltaY: 5000 });
+    expect(mouseParams({ type: 'mouse', kind: 'move', x: 'a', y: 2 })).toBeNull();
+    expect(mouseParams({ type: 'mouse', kind: 'fly', x: 1, y: 2 })).toBeNull();
+  });
+});
+
+describe('the socket', () => {
+  it('answers the handshake and reads masked frames', () => {
+    expect(acceptKey('dGhlIHNhbXBsZSBub25jZQ==')).toBe('s3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
+    const payload = Buffer.from('{"type":"ack"}');
+    const mask = Buffer.from([1, 2, 3, 4]);
+    const masked = Buffer.from(payload.map((b, i) => b ^ mask[i & 3]));
+    const f = Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]);
+    const p = parse(Buffer.concat([f, Buffer.from([0x81])]))!;
+    expect(p).toMatchObject({ fin: true, opcode: 1, used: f.length });
+    expect(p.payload.toString()).toBe('{"type":"ack"}');
+    expect(parse(f.subarray(0, 5))).toBeNull();
+    expect(() => parse(Buffer.from([0x81, 0x02, 1, 2]))).toThrow(/masked/);
+  });
+  it('frames messages of any size', () => {
+    expect(frame(1, Buffer.from('hi'))).toEqual(Buffer.from([0x81, 2, 104, 105]));
+    const mid = frame(2, Buffer.alloc(300));
+    expect([mid[1], mid.readUInt16BE(2), mid.length]).toEqual([126, 300, 304]);
+    const big = frame(2, Buffer.alloc(70000));
+    expect([big[1], Number(big.readBigUInt64BE(2)), big.length]).toEqual([127, 70000, 70010]);
+  });
+});
