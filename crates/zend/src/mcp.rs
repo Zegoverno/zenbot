@@ -1231,7 +1231,7 @@ mod tests {
             ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         }
 
-        async fn discover(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<rmcp::model::DiscoverResult, McpError> {
+        async fn discover(&self, _: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<rmcp::model::DiscoverResult, McpError> {
             if self.0 {
                 return Err(McpError::method_not_found::<rmcp::model::DiscoverRequestMethod>());
             }
@@ -1498,6 +1498,20 @@ mod tests {
         let zenbot = crate::agents::tests_agent("zenbot", "none");
         let names: Vec<String> = pick(None, &global, &zenbot).0.into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["cal", "mail", "shared"]);
+    }
+
+    #[test]
+    fn resource_and_prompt_operations_follow_capabilities_include_and_exclude() {
+        let server = server_for(json!({"command":"x"}));
+        let entries = service_entries(&server.cfg, &json!({"resources":{},"prompts":{}}));
+        assert_eq!(entries.len(), 5);
+        assert!(service_entries(&server.cfg, &json!({"tools":{}})).is_empty());
+        assert_eq!(service_method("zen_resources_read"), Some("resources/read"));
+        let read = entries.iter().find(|t| t.name == "zen_resources_read").unwrap();
+        assert_eq!(missing_args(&read.schema, &json!({})), vec!["uri"]);
+        let narrowed = server_for(json!({"command":"x", "include": ["zen_prompts_get", "echo"], "exclude": ["echo"]}));
+        let names: Vec<String> = service_entries(&narrowed.cfg, &json!({"resources":{},"prompts":{}})).into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["zen_prompts_get"]);
     }
 
     #[test]
