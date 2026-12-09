@@ -289,7 +289,7 @@
     const now = performance.now();
     if (now - lastMove < 30) return;
     lastMove = now;
-    send({ type: 'mouse', kind: 'move', ...point(e), button: 0, buttons: e.buttons, mods: modsOf(e) });
+    send({ type: 'mouse', kind: 'move', ...point(e), button: e.buttons & 1 ? 0 : e.buttons & 2 ? 2 : e.buttons & 4 ? 1 : 0, buttons: e.buttons, mods: modsOf(e) });
   }
   function pup(e: PointerEvent) {
     if (pointing) {
@@ -361,7 +361,16 @@
   onMount(() => {
     void loadLists();
     connect();
+    const reclaimView = () => {
+      if (document.hidden) return;
+      sentView = '';
+      sendView();
+    };
+    document.addEventListener('visibilitychange', reclaimView);
+    window.addEventListener('focus', reclaimView);
     return () => {
+      document.removeEventListener('visibilitychange', reclaimView);
+      window.removeEventListener('focus', reclaimView);
       alive = false;
       clearTimeout(retry);
       clearTimeout(viewTimer);

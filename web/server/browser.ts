@@ -220,9 +220,12 @@ class Cdp {
     const url = String(((await res.json()) as { webSocketDebuggerUrl?: unknown }).webSocketDebuggerUrl ?? '');
     if (!/^ws:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(url)) throw new Error('no DevTools endpoint');
     const ws = new WebSocket(url);
+    const timeout = AbortSignal.timeout(5000);
     await new Promise<void>((ok, fail) => {
-      ws.onopen = () => ok();
-      ws.onerror = () => fail(new Error('could not reach the browser'));
+      const abort = () => { ws.close(); fail(timeout.reason); };
+      timeout.addEventListener('abort', abort, { once: true });
+      ws.onopen = () => { timeout.removeEventListener('abort', abort); ok(); };
+      ws.onerror = () => { timeout.removeEventListener('abort', abort); fail(new Error('could not reach the browser')); };
     });
     return new Cdp(ws);
   }
@@ -367,9 +370,17 @@ class Hub {
       cdp.on('Page.frameStoppedLoading', (p, sid) => { if (sid === this.session && p.frameId === this.shown) { this.patch({ loading: false }); this.refresh(); } });
       cdp.on('Page.frameNavigated', (p, sid) => { if (sid === this.session && !p.frame.parentId) { this.pointEpoch++; this.refresh(); } });
       cdp.on('Page.navigatedWithinDocument', (_p, sid) => { if (sid === this.session) this.refresh(); });
+      let dialog: ReturnType<typeof setTimeout> | undefined;
+      cdp.on('Page.javascriptDialogClosed', (_p, sid) => { if (sid === this.session) clearTimeout(dialog); });
       cdp.on('Page.javascriptDialogOpening', (p, sid) => {
-        // A dialog freezes the page and its stream: alerts are accepted, the rest dismissed.
-        if (sid === this.session) cdp.send('Page.handleJavaScriptDialog', { accept: p.type === 'alert' || p.type === 'beforeunload' }, sid).catch(() => {});
+        if (sid !== this.session) return;
+        clearTimeout(dialog);
+        // Give the other CDP client a chance to handle the dialog before unfreezing the panel.
+        dialog = setTimeout(() => {
+          if (this.cdp === cdp && this.session === sid) void cdp.send('Page.handleJavaScriptDialog', {
+            accept: p.type === 'alert' || p.type === 'beforeunload',
+          }, sid).catch(() => {});
+        }, 1500);
       });
       await cdp.send('Target.setDiscoverTargets', { discover: true });
       // A page's title changes after it loads (a script, a single-page app) without Chromium telling
@@ -385,7 +396,7 @@ class Hub {
       const { targetInfos } = await cdp.send('Target.getTargets');
       this.pages.clear();
       for (const t of targetInfos) if (isPage(t)) this.pages.set(t.targetId, page(t));
-      await this.pick();
+      await this.pick(undefined, false);
       this.ready = true;
       this.status('ready');
     } catch {
@@ -456,9 +467,11 @@ class Hub {
   }
 
   /** The shown page after a start or a close: the opener of the page that closed, else the first one left, or a new blank one. */
-  private async pick(prefer?: string) {
-    const first = prefer && this.pages.has(prefer) ? prefer : [...this.pages.keys()][0];
-    if (first) return this.show(first);
+  private async pick(prefer?: string, closeOthers = true) {
+    const pages = [...this.pages.values()].reverse();
+    const first = prefer && this.pages.has(prefer) ? prefer :
+      (pages.find((p) => p.opener) ?? pages.find((p) => p.url !== 'about:blank') ?? pages[0])?.id;
+    if (first) return this.show(first, closeOthers);
     try {
       const { targetId } = await this.cdp!.send('Target.createTarget', { url: 'about:blank' });
       if (!this.pages.has(targetId)) this.pages.set(targetId, { id: targetId, url: 'about:blank', title: '' });
@@ -467,11 +480,11 @@ class Hub {
   }
 
   /** Makes `id` the page on view and closes the others, except the pages that opened it (a popup's login posts back to its opener). */
-  private async show(id: string) {
+  private async show(id: string, closeOthers = true) {
     const cdp = this.cdp;
     if (!cdp) return;
     const keep = new Set(this.openers(this.pages.get(id) ?? { id, url: '', title: '' }));
-    for (const other of [...this.pages.keys()]) {
+    for (const other of closeOthers ? [...this.pages.keys()] : []) {
       if (other === id || keep.has(other)) continue;
       this.pages.delete(other);
       cdp.send('Target.closeTarget', { targetId: other }).catch(() => {});
@@ -487,7 +500,10 @@ class Hub {
     }
     try {
       const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: id, flatten: true });
-      if (this.shown !== id || this.cdp !== cdp) return;
+      if (this.shown !== id || this.cdp !== cdp || this.session) {
+        void cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+        return;
+      }
       this.session = sessionId;
       this.applied = '';
       this.last = null;
@@ -542,7 +558,7 @@ class Hub {
     try {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: v.w, height: v.h, deviceScaleFactor: v.dpr, mobile: false }, sid);
       await cdp.send('Page.stopScreencast', {}, sid).catch(() => {});
-      await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: Math.round(v.w * v.dpr), maxHeight: Math.round(v.h * v.dpr), everyNthFrame: 1 }, sid);
+      await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: Math.min(4000, Math.round(v.w * v.dpr)), maxHeight: Math.min(4000, Math.round(v.h * v.dpr)), everyNthFrame: 1 }, sid);
     } catch {}
   }
 
@@ -616,11 +632,15 @@ class Hub {
     }
     if (!cdp || !sid) return;
     const run = (method: string, params: object) => cdp.send(method, params, sid).catch(() => {});
+    if ((m.type === 'wheel' || m.type === 'key' || (m.type === 'mouse' && m.kind === 'down'))
+      && c.view && [...this.clients].at(-1) !== c) {
+      this.clients.delete(c);
+      this.clients.add(c);
+      void this.applyView();
+    }
     if (m.type === 'mouse' || m.type === 'wheel') {
       const p = mouseParams(m);
       if (!p) return;
-      this.clients.delete(c);
-      this.clients.add(c);
       void run('Input.dispatchMouseEvent', p).then(() => {
         if (p.type === 'mouseReleased') void this.editable();
       });

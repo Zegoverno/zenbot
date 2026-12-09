@@ -55,7 +55,7 @@ Description=zen's VM browser (Chromium, DevTools on 127.0.0.1:$port)
 [Service]
 WorkingDirectory=$APPS/current
 ExecStart=$node server/browser-launch.ts
-Restart=on-failure
+Restart=always
 RestartSec=5
 Environment=ZEN_BROWSER_PORT=$port
 EnvironmentFile=-$SETTINGS
@@ -64,10 +64,10 @@ EnvironmentFile=-$SETTINGS
 WantedBy=default.target"
   local changed=1
   [ "$(cat "$unit" 2>/dev/null)" != "$new" ] || changed=
-  printf '%s\n' "$new" > "$unit"
-  systemctl --user daemon-reload
-  systemctl --user enable --quiet zen-browser.service
-  if [ -n "$changed" ]; then systemctl --user restart zen-browser.service; else systemctl --user start zen-browser.service; fi
+  printf '%s\n' "$new" > "$unit" || return 1
+  systemctl --user daemon-reload || return 1
+  systemctl --user enable --quiet zen-browser.service || return 1
+  if [ -n "$changed" ]; then systemctl --user restart zen-browser.service; else systemctl --user start zen-browser.service; fi || return 1
   for i in $(seq 30); do curl -sf -o /dev/null --max-time 2 "http://127.0.0.1:$port/json/version" && break; sleep 0.5; done
   if curl -sf -o /dev/null --max-time 2 "http://127.0.0.1:$port/json/version"; then echo "web: zen-browser running on :$port"
   else
@@ -130,7 +130,7 @@ UNIT
     fi
     return 1
   fi
-  install_browser "$node"
+  install_browser "$node" || echo "web: could not install or start zen-browser" >&2
   # Keep this build and the one before it.
   local old
   for old in "$APPS"/*/; do

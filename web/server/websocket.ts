@@ -52,7 +52,6 @@ export function parse(buf: Buffer): Parsed | null {
 export type Conn = {
   send(data: string | Buffer): void;
   /** Bytes written but not yet taken by the network: a slow reader's backlog. */
-  buffered(): number;
   close(code?: number): void;
   onmessage: (data: string | Buffer) => void;
   onclose: () => void;
@@ -71,7 +70,6 @@ export function accept(req: IncomingMessage, socket: Duplex, head: Buffer): Conn
     send: (data) => {
       if (open) socket.write(typeof data === 'string' ? frame(1, Buffer.from(data)) : frame(2, data));
     },
-    buffered: () => ((socket as { writableLength?: number }).writableLength ?? 0),
     close: (code = 1000) => {
       if (open) {
         open = false;
@@ -111,8 +109,8 @@ export function accept(req: IncomingMessage, socket: Duplex, head: Buffer): Conn
     }
   };
   socket.on('data', feed);
-  socket.on('error', () => conn.close(1006));
-  socket.on('close', () => conn.close(1006));
+  socket.on('error', () => conn.close());
+  socket.on('close', () => conn.close());
   if (head.length) feed(head);
   return conn;
 }
