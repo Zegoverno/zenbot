@@ -1209,7 +1209,202 @@ mod tests {
         assert!(ui_card("fit", &t, &json!({}), &huge).is_none());
     }
 
-/*TESTS_REMOVED*/
+    use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitationAction, InputRequest, InputRequests, InputRequiredResult, ListToolsResult, ServerCapabilities, ServerConfig, Tool};
+    use rmcp::{ServerHandler, ServiceExt};
+
+    /// The SDK's own server, as a fixture: tools `echo`, `secret` (for include/exclude), `ask_legacy`
+    /// (a form as a `elicitation/create` request) and `ask_mrtr` (a form as an `input_required`
+    /// result). `Fixture(true)` is a server from before 2026: it knows no `server/discover`.
+    #[derive(Clone)]
+    struct Fixture(bool);
+
+    fn form(message: &str) -> ElicitRequestParams {
+        ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: message.into(),
+            requested_schema: serde_json::from_value(json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]})).unwrap(),
+        }
+    }
+
+    impl ServerHandler for Fixture {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn discover(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<rmcp::model::DiscoverResult, McpError> {
+            if self.0 {
+                return Err(McpError::method_not_found::<rmcp::model::DiscoverRequestMethod>());
+            }
+            Ok(rmcp::model::DiscoverResult::from_server_info(self.supported_protocol_versions().into_owned(), self.get_info()))
+        }
+
+        async fn list_tools(&self, _: Option<rmcp::model::PaginatedRequestParams>, _: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<ListToolsResult, McpError> {
+            let schema = Arc::new(json!({"type":"object"}).as_object().unwrap().clone());
+            Ok(ListToolsResult::with_all_items(["echo", "secret", "ask_legacy", "ask_mrtr"].map(|n| Tool::new(n, format!("The {n} tool."), schema.clone())).to_vec()))
+        }
+
+        async fn call_tool(&self, request: CallToolRequestParams, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResponse, McpError> {
+            let text = |t: String| Ok(CallToolResult::success(vec![ContentBlock::text(t)]).into());
+            match request.name.as_ref() {
+                "echo" => text(format!("echo: {}", request.arguments.unwrap_or_default().get("message").and_then(Value::as_str).unwrap_or(""))),
+                "ask_legacy" => {
+                    let answer = context.peer.create_elicitation(form("Name?")).await.map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    text(format!("{:?}: {}", answer.action, answer.content.unwrap_or_default()))
+                }
+                "ask_mrtr" => match request.input_responses.as_ref().and_then(|r| r.get("who")) {
+                    None => {
+                        let mut ask = InputRequests::new();
+                        ask.insert("who".into(), InputRequest::Elicitation(rmcp::model::ElicitRequest::new(form("Name?"))));
+                        Ok(InputRequiredResult::new(Some(ask), Some("round-1".into())).into())
+                    }
+                    Some(answer) => text(format!("{} {}: {}", request.request_state.unwrap_or_default(), answer["action"], answer["content"])),
+                },
+                _ => Err(McpError::invalid_params("unknown tool", None)),
+            }
+        }
+    }
+
+    fn server_for(config: Value) -> Server {
+        let (configs, problems) = parse_config(&json!({"mcpServers":{"fixture": config}}).to_string());
+        assert!(problems.is_empty(), "{problems:?}");
+        Server { cfg: configs[0].clone(), agent: None, state: Mutex::default(), auth: Arc::default() }
+    }
+
+    /// The fixture on one end of an in-memory pipe, zenbot's client on the other.
+    async fn connect_pipe(server: &Server, legacy: bool) -> Arc<Conn> {
+        let (server_end, client_end) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            if let Ok(running) = Fixture(legacy).serve(server_end).await { let _ = running.waiting().await; }
+        });
+        server.open(client_end, None, None).await.unwrap()
+    }
+
+    async fn echo(server: &Server, conn: &Arc<Conn>) -> String {
+        let result = server.operate(conn, "tools/call", json!({"name":"echo","arguments":{"message":"hi"}}), None).await.unwrap();
+        result_text(&result)
+    }
+
+    #[tokio::test]
+    async fn a_2026_server_is_spoken_to_in_2026() {
+        let server = server_for(json!({"command":"unused"}));
+        let conn = connect_pipe(&server, false).await;
+        assert_eq!(conn.protocol, "2026-07-28");
+        assert!(conn.capabilities().get("tools").is_some());
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+        let tools: Vec<String> = server.list_tools(&conn).await.unwrap().into_iter().map(|t| t.name).collect();
+        assert_eq!(tools, ["echo", "secret", "ask_legacy", "ask_mrtr"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_from_before_2026_is_spoken_to_in_2025_11_25() {
+        let server = server_for(json!({"command":"unused"}));
+        let conn = connect_pipe(&server, true).await;
+        assert_eq!(conn.protocol, "2025-11-25");
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+    }
+
+    /// The e2e fixture server (scripts/e2e/mcp_server.py) speaks 2025-06-18 only and answers
+    /// `server/discover` with "unknown method", as servers of that era do.
+    fn old_server_script() -> String {
+        format!("{}/../../scripts/e2e/mcp_server.py", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[tokio::test]
+    async fn an_old_stdio_server_is_spoken_to_in_2025_06_18_over_a_real_process() {
+        let dir = crate::test_util::TestDir::new("mcp-old-stdio");
+        let server = server_for(json!({"command":"unused"}));
+        let child = tokio::process::Command::new("python3").arg(old_server_script()).current_dir(&*dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).kill_on_drop(true).spawn().unwrap();
+        let conn = server.open_stdio(child, None).await.unwrap();
+        assert_eq!(conn.protocol, "2025-06-18");
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+        let names: Vec<String> = server.list_tools(&conn).await.unwrap().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["echo", "add", "slow", "huge"]);
+        // A server's error is the call's, the connection stays.
+        let error = server.operate(&conn, "tools/call", json!({"name":"nope","arguments":{}}), None).await.unwrap_err();
+        assert!(format!("{error:#}").contains("unknown tool"), "{error:#}");
+        assert!(conn.usable());
+        // A message past the limit fails the call, and the next one starts a new session.
+        let big = server.operate(&conn, "tools/call", json!({"name":"huge","arguments":{}}), None).await.unwrap_err();
+        assert!(format!("{big:#}").to_lowercase().contains("line length") || format!("{big:#}").contains("exceed"), "{big:#}");
+    }
+
+    #[tokio::test]
+    async fn an_old_http_server_is_spoken_to_in_2025_06_18_and_a_slow_call_times_out() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut script = std::process::Command::new("python3").arg(old_server_script()).args(["--http", &port.to_string()]).stdin(Stdio::null()).spawn().unwrap();
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let server = server_for(json!({"url": format!("http://127.0.0.1:{port}/mcp"), "headers": {"X-Zen-Test": "1"}, "timeout_s": 1, "exclude": ["huge"]}));
+        let (conn, tools) = server.connect().await.unwrap();
+        assert_eq!(conn.protocol, "2025-06-18");
+        assert_eq!(tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["echo", "add", "slow"], "exclude applies");
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+        let slow = server.operate(&conn, "tools/call", json!({"name":"slow","arguments":{"seconds":3}}), None).await.unwrap_err();
+        assert!(format!("{slow:#}").contains("timed out after 1s"), "{slow:#}");
+        assert!(!conn.usable(), "a call that timed out on a server with nothing else running starts it anew");
+        let _ = script.kill();
+    }
+
+    #[tokio::test]
+    async fn a_2026_http_server_is_spoken_to_in_2026() {
+        use rmcp::transport::streamable_http_server::{session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService};
+        let service = StreamableHttpService::new(|| Ok(Fixture(false)), Arc::new(LocalSessionManager::default()), StreamableHttpServerConfig::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { let _ = axum::serve(listener, axum::Router::new().nest_service("/mcp", service)).await; });
+        let server = server_for(json!({"url": url, "include": ["echo"]}));
+        let (conn, tools) = server.connect().await.unwrap();
+        assert_eq!(conn.protocol, "2026-07-28");
+        assert_eq!(tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["echo"], "include applies");
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+        task.abort();
+    }
+
+    /// Waits for the form a call put to the owner and answers it (`zen mcp-respond`).
+    async fn owner_answers(db: &sqlx::SqlitePool, session: Uuid, name: &str) -> String {
+        let id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(id) = sqlx::query_scalar::<_, Uuid>("SELECT id FROM mcp_interactions WHERE session_id=$1 AND status='pending'").bind(session).fetch_optional(db).await.unwrap() { break id; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the form reached the owner");
+        crate::mcp_interaction::respond(db, id, &json!({"action":"accept","content":{"name":name}})).await.unwrap();
+        sqlx::query_scalar::<_, String>("SELECT message FROM mcp_interactions WHERE id=$1").bind(id).fetch_one(db).await.unwrap()
+    }
+
+    /// A form reaches the owner and its answer the server, both as the legacy request (2025-11-25)
+    /// and as an MRTR `input_required` round (2026-07-28); a form with no owner behind the call is refused.
+    #[tokio::test]
+    async fn forms_reach_the_owner_by_request_and_by_mrtr() {
+        let (_dir, db) = crate::test_util::database().await;
+        let app = crate::test_util::app(db.clone());
+        let session = Uuid::new_v4();
+        sqlx::query("INSERT INTO sessions(id,model) VALUES($1,'faux/smoke')").bind(session).execute(&db).await.unwrap();
+        for (legacy, tool, expect) in [
+            (true, "ask_legacy", "Accept: {\"name\":\"Jo\"}"),
+            (false, "ask_mrtr", "round-1 \"accept\": {\"name\":\"Jo\"}"),
+        ] {
+            let server = Arc::new(server_for(json!({"command":"unused", "timeout_s": 5})));
+            let conn = connect_pipe(&server, legacy).await;
+            let call = {
+                let (server, conn, app) = (server.clone(), conn.clone(), app.clone());
+                tokio::spawn(async move { server.operate(&conn, "tools/call", json!({"name":tool,"arguments":{}}), Some((&app, session))).await })
+            };
+            let message = owner_answers(&db, session, "Jo").await;
+            assert_eq!(message, "Name?");
+            assert_eq!(result_text(&call.await.unwrap().unwrap()), expect, "{tool}");
+            assert_eq!(conn.shared.calls.lock().unwrap().len(), 0, "the call is forgotten");
+        }
+        // No owner behind the call (a plugin's UI, discovery): the form is refused, not guessed.
+        let server = server_for(json!({"command":"unused"}));
+        let conn = connect_pipe(&server, true).await;
+        let refused = server.operate(&conn, "tools/call", json!({"name":"ask_legacy","arguments":{}}), None).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("unambiguous"), "{refused:#}");
+        let _ = ElicitationAction::Accept;
+    }
+
     #[test]
     fn config_expands_variables_and_reports_problems() {
         std::env::set_var("ZEN_TEST_MCP_TOKEN", "s3cret");
