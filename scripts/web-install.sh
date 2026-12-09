@@ -10,6 +10,11 @@
 # Settings for the service go in ~/.config/zen-web.env (ZEN_WEB_* in web/README.md); kernel
 # secrets in ~/.zenbot/env never reach it. `ZEN_WEB_REPLACES` (in its settings) names an older
 # user unit on the same port, retired at install.
+# Once zen-web answers, install also (re)writes the user unit `zen-browser`: the VM browser the
+# Browser tab shows (web/server/browser-launch.ts: Chromium with a private profile, DevTools on
+# 127.0.0.1:19222, ZEN_BROWSER_PORT). It is started if it isn't running and restarted only when its
+# unit changed (an upgrade doesn't close the owner's page); a browser that doesn't start is a
+# warning, never a rollback of the web app. A trial unit (ZEN_WEB_UNIT) leaves it alone.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.local/node/bin:$PATH"
@@ -38,6 +43,37 @@ build() { # out
 answers() { # port
   local h; h=$(setting ZEN_WEB_AUTH_HEADER); h=${h:-X-ExeDev-UserID}
   curl -sf -o /dev/null --max-time 5 -H "$h: install-check" "http://127.0.0.1:$1/"
+}
+
+install_browser() { # node
+  [ "$NAME" = zen-web ] || return 0
+  local node=$1 unit=$HOME/.config/systemd/user/zen-browser.service new port i
+  port=$(setting ZEN_BROWSER_PORT); port=${port:-19222}
+  new="[Unit]
+Description=zen's shared browser (Chromium, DevTools on 127.0.0.1:$port)
+
+[Service]
+WorkingDirectory=$APPS/current
+ExecStart=$node server/browser-launch.ts
+Restart=always
+RestartSec=5
+Environment=ZEN_BROWSER_PORT=$port
+EnvironmentFile=-$SETTINGS
+
+[Install]
+WantedBy=default.target"
+  local changed=1
+  [ "$(cat "$unit" 2>/dev/null)" != "$new" ] || changed=
+  printf '%s\n' "$new" > "$unit" || return 1
+  systemctl --user daemon-reload || return 1
+  systemctl --user enable --quiet zen-browser.service || return 1
+  if [ -n "$changed" ]; then systemctl --user restart zen-browser.service; else systemctl --user start zen-browser.service; fi || return 1
+  for i in $(seq 30); do curl -sf -o /dev/null --max-time 2 "http://127.0.0.1:$port/json/version" && break; sleep 0.5; done
+  if curl -sf -o /dev/null --max-time 2 "http://127.0.0.1:$port/json/version"; then echo "web: zen-browser running on :$port"
+  else
+    echo "web: zen-browser did not answer on :$port (the Browser tab says so; journalctl --user -u zen-browser)" >&2
+    journalctl --user -u zen-browser.service -n 8 --no-pager -o cat >&2 2>/dev/null || true
+  fi
 }
 
 install_build() { # dir name
@@ -94,6 +130,7 @@ UNIT
     fi
     return 1
   fi
+  install_browser "$node" || echo "web: could not install or start zen-browser" >&2
   # Keep this build and the one before it.
   local old
   for old in "$APPS"/*/; do

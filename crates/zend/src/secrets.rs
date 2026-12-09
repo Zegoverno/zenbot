@@ -63,12 +63,12 @@ pub fn database_files() -> Vec<std::path::PathBuf> {
 
 /// The files and folders that hold secrets: under the zen home zenbot's API token, the database
 /// password, the settings file (and the copy an upgrade keeps when it rewrites it), the MCP config
-/// and the Matrix channel's sign-in; the engines' sign-ins. Hidden from a
+/// and the Matrix channel's sign-in, the VM browser's profile (its cookies and logins); the engines' sign-ins. Hidden from a
 /// verifier's sandboxed shell and refused to its `read` (tools.rs). Only those that exist.
 pub fn secret_files() -> Vec<std::path::PathBuf> {
     let home = crate::zen_home();
     let user = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let mut paths: Vec<std::path::PathBuf> = ["mcp-auth", "token", "db-password", "env", "env.prev", "mcp.json", "matrix.env", "matrix"].iter().map(|f| home.join(f)).collect();
+    let mut paths: Vec<std::path::PathBuf> = ["mcp-auth", "token", "db-password", "env", "env.prev", "mcp.json", "matrix.env", "matrix", "browser/profile"].iter().map(|f| home.join(f)).collect();
     paths.push(crate::mcp::config_path());
     paths.extend(database_files());
     paths.extend([user.join(".codex/auth.json"), user.join(".claude/.credentials.json"),

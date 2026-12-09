@@ -16,8 +16,12 @@ import path from 'node:path';
 const TIMEOUT = 25_000;
 const MAX_SIDE = 4000;
 
-/** The Chromium to run: `ZEN_WEB_CHROMIUM`, else Playwright's newest headless shell or Chromium. */
-export async function findChromium(env = process.env, home = os.homedir()): Promise<string | null> {
+/**
+ * The Chromium to run: `ZEN_WEB_CHROMIUM`, else Playwright's newest headless shell or Chromium.
+ * `full` skips the headless shell: the VM browser needs the real Chromium (`--headless=new`, with a
+ * profile, logins and extensions' worth of features).
+ */
+export async function findChromium(env = process.env, home = os.homedir(), full = false): Promise<string | null> {
   if (env.ZEN_WEB_CHROMIUM) return env.ZEN_WEB_CHROMIUM;
   const root = env.PLAYWRIGHT_BROWSERS_PATH || path.join(home, '.cache/ms-playwright');
   let names: string[] = [];
@@ -40,7 +44,7 @@ export async function findChromium(env = process.env, home = os.homedir()): Prom
     return null;
   };
   return (
-    (await pick('chromium_headless_shell-', ['chrome-headless-shell-linux64/chrome-headless-shell', 'chrome-linux/headless_shell'])) ??
+    (full ? null : await pick('chromium_headless_shell-', ['chrome-headless-shell-linux64/chrome-headless-shell', 'chrome-linux/headless_shell'])) ??
     (await pick('chromium-', ['chrome-linux64/chrome', 'chrome-linux/chrome']))
   );
 }

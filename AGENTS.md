@@ -14,8 +14,8 @@ and where things are; each module's header comment is its design note.
 - **Never** run `systemctl restart zenbot` or kill `zend`: that ends the session you're running in.
   Ship with `scripts/upgrade.sh`.
 - Schema changes go in a new file in `crates/zend/sqlite-migrations/`; never edit an applied one.
-- No secrets in the repo, logs or output: `~/.zenbot/token`, `env`, `matrix.env`, `matrix/` and the
-  database are private.
+- No secrets in the repo, logs or output: `~/.zenbot/token`, `env`, `matrix.env`, `matrix/`,
+  `browser/profile/` (the VM browser's cookies and logins) and the database are private.
 
 ## Making a change
 

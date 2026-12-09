@@ -6,6 +6,7 @@
 //   `/run`, `/root`, `/tmp`, `/var`, other homes, `/etc`'s shadow, sudoers, ssh and private keys,
 //   the VM's `/exe.dev`); the home folder's own secrets are denied as below.
 // - Secrets are never listed or read: zen's token, settings and database, the engines' sign-ins,
+//   the VM browser's profile (its cookies and logins),
 //   ssh, gpg and cloud credentials (the terminal app's list, and more, since a web page is easier
 //   to reach than a terminal). Anything under a denied folder is denied too.
 // - Reads stop at 2 MB; a binary file says so instead of its bytes. Images (not SVG) are served as
@@ -31,7 +32,7 @@ const MAX = 2 * 1024 * 1024;
 
 const DENIED = [
   '.zenbot/token', '.zenbot/db-password', '.zenbot/env', '.zenbot/env.prev', '.zenbot/mcp.json',
-  '.zenbot/matrix.env', '.zenbot/matrix', '.zenbot/mcp-auth', '.zenbot/zen.sqlite3',
+  '.zenbot/matrix.env', '.zenbot/matrix', '.zenbot/mcp-auth', '.zenbot/browser/profile', '.zenbot/zen.sqlite3',
   '.zenbot/zen.sqlite3-wal', '.zenbot/zen.sqlite3-shm', '.codex/auth.json', '.claude/.credentials.json',
   '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker/config.json', '.config/gh', '.config/gcloud',
   '.netrc', '.git-credentials', '.npmrc', '.pypirc',

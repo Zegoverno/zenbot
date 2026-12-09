@@ -20,6 +20,7 @@ describe('preview shots', () => {
       writeFileSync(path.join(root, d, f), '');
     }
     expect(await findChromium({ PLAYWRIGHT_BROWSERS_PATH: root })).toBe(path.join(root, 'chromium_headless_shell-1250/chrome-headless-shell-linux64/chrome-headless-shell'));
+    expect(await findChromium({ PLAYWRIGHT_BROWSERS_PATH: root }, undefined, true)).toBe(path.join(root, 'chromium-1300/chrome-linux64/chrome'));
     expect(await findChromium({ ZEN_WEB_CHROMIUM: '/x/chrome' })).toBe('/x/chrome');
     expect(await findChromium({ PLAYWRIGHT_BROWSERS_PATH: path.join(root, 'none') })).toBeNull();
   });
