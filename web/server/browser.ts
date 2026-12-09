@@ -11,7 +11,9 @@
 //   of the client that spoke last; headless Chromium's screencast still sends CSS pixels, so a
 //   high-density screen gets a 1x picture). State (url, title, loading, back/forward) is sent as it changes.
 // - One tab: the view shows one page. A new page (a popup, `target=_blank`, the agent opening one)
-//   takes the view and the other pages are closed; with none left, a blank one opens.
+//   takes the view and the other pages are closed; with none left, a blank one opens. A popup that
+//   can reach its opener (`window.open`: the sign-in windows of Google, GitHub…, which post back to
+//   `window.opener`) keeps the opener open, only not shown; when the popup closes the view returns to it.
 // - Input: mouse, wheel, keys (`keyParams`), pasted or typed text (`Input.insertText`), and the
 //   address bar (`resolveUrl`: a web address, localhost, or a DuckDuckGo search; never `file:`,
 //   `javascript:` or other schemes). Every field from the page is checked and bounded.
@@ -255,7 +257,7 @@ class Cdp {
 type View = { w: number; h: number; dpr: number };
 type Client = { conn: Conn; view: View | null; inflight: boolean; sent: number };
 type State = { url: string; title: string; loading: boolean; back: boolean; forward: boolean };
-type Page = { id: string; url: string; title: string };
+type Page = { id: string; url: string; title: string; opener?: string };
 
 const ACK_WAIT = 400;
 const EDITABLE = `(() => { const a = document.activeElement; return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)); })()`;
@@ -417,17 +419,27 @@ class Hub {
     if (t.targetId === this.shown) this.patch({ url: t.url, title: t.title });
   }
   private destroyed(id: string) {
-    if (!this.pages.delete(id)) return;
+    const gone = this.pages.get(id);
+    if (!gone) return;
+    const back = this.openers(gone); // before it leaves the map: the pages that opened it, nearest first
+    this.pages.delete(id);
     if (id === this.shown) {
       this.shown = null;
       this.session = null;
-      void this.pick();
+      void this.pick(back[0]);
     }
   }
 
-  /** The shown page after a start or a close: the first one left, or a new blank one. */
-  private async pick() {
-    const first = [...this.pages.keys()][0];
+  /** The open pages that (transitively) opened `p`, nearest first. */
+  private openers(p: Page): string[] {
+    const out: string[] = [];
+    for (let o = p.opener; o && this.pages.has(o) && !out.includes(o); o = this.pages.get(o)!.opener) out.push(o);
+    return out;
+  }
+
+  /** The shown page after a start or a close: the opener of the page that closed, else the first one left, or a new blank one. */
+  private async pick(prefer?: string) {
+    const first = prefer && this.pages.has(prefer) ? prefer : [...this.pages.keys()][0];
     if (first) return this.show(first);
     try {
       const { targetId } = await this.cdp!.send('Target.createTarget', { url: 'about:blank' });
@@ -436,18 +448,25 @@ class Hub {
     } catch {}
   }
 
-  /** Makes `id` the page on view and closes the others. */
+  /** Makes `id` the page on view and closes the others, except the pages that opened it (a popup's login posts back to its opener). */
   private async show(id: string) {
     const cdp = this.cdp;
     if (!cdp) return;
+    const keep = new Set(this.openers(this.pages.get(id) ?? { id, url: '', title: '' }));
     for (const other of [...this.pages.keys()]) {
-      if (other === id) continue;
+      if (other === id || keep.has(other)) continue;
       this.pages.delete(other);
       cdp.send('Target.closeTarget', { targetId: other }).catch(() => {});
     }
     if (this.shown === id && this.session) return;
+    const old = this.session;
     this.shown = id;
     this.session = null;
+    if (old) {
+      // The page that was shown (an opener kept alive) stops streaming; it stays open for the agent.
+      cdp.send('Page.stopScreencast', {}, old).catch(() => {});
+      cdp.send('Target.detachFromTarget', { sessionId: old }).catch(() => {});
+    }
     try {
       const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: id, flatten: true });
       if (this.shown !== id || this.cdp !== cdp) return;
@@ -621,7 +640,8 @@ class Hub {
 }
 
 const isPage = (t: any) => t?.type === 'page' && typeof t.targetId === 'string' && !/^(devtools|chrome-extension):/.test(String(t.url));
-const page = (t: any): Page => ({ id: t.targetId, url: String(t.url ?? ''), title: String(t.title ?? '') });
+// `openerId` is set for `rel=noopener` pages too; only a page that can reach its opener needs it kept.
+const page = (t: any): Page => ({ id: t.targetId, url: String(t.url ?? ''), title: String(t.title ?? ''), ...(typeof t.openerId === 'string' && t.canAccessOpener === true ? { opener: t.openerId } : {}) });
 
 const hub = new Hub(CDP_PORT);
 

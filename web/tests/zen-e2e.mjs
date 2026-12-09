@@ -490,13 +490,15 @@ const TEST_PAGE = `<!doctype html><title>zen test page</title><body style="margi
 <input id="in" style="position:absolute;left:20px;top:150px;width:300px;height:40px;font-size:18px">
 <a href="/second" style="position:absolute;left:20px;top:220px;font-size:20px">second page</a>
 <a href="/popup" target="_blank" style="position:absolute;left:20px;top:260px;font-size:20px">popup</a>
-<script>document.getElementById('in').oninput = (e) => fetch('/report?typed=' + encodeURIComponent(e.target.value));
+<button id="signin" style="position:absolute;left:20px;top:300px;width:200px;height:40px" onclick="window.open('/auth', 'auth', 'width=400,height=300')">sign in</button>
+<script>addEventListener('message', (e) => fetch('/report?msg=' + encodeURIComponent(e.data)));
+document.getElementById('in').oninput = (e) => fetch('/report?typed=' + encodeURIComponent(e.target.value));
 addEventListener('scroll', () => fetch('/report?scroll=' + Math.round(scrollY)));</script>`;
 const testPage = createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
   if (u.pathname === '/report') { for (const [k, v] of u.searchParams) reported[k] = v; return res.end('ok'); }
   res.writeHead(200, { 'content-type': 'text/html' });
-  res.end(u.pathname === '/second' ? '<!doctype html><title>second</title><h1>second page</h1>' : u.pathname === '/popup' ? '<!doctype html><title>popup page</title><h1>popup</h1>' : TEST_PAGE);
+  res.end(u.pathname === '/second' ? '<!doctype html><title>second</title><h1>second page</h1>' : u.pathname === '/auth' ? '<!doctype html><title>auth</title><script>opener.postMessage("signed-in", "*"); setTimeout(() => close(), 150)</script>' : u.pathname === '/popup' ? '<!doctype html><title>popup page</title><h1>popup</h1>' : TEST_PAGE);
 }).listen(BR_PAGE, '127.0.0.1');
 
 const server = spawn(process.execPath, ['server/main.ts', '--dev'], {
@@ -1854,6 +1856,15 @@ try {
     assert.equal((await post({ list: 'toread', action: 'add', url: pageUrl }, {})).status, 403, 'writes need X-Zen-Web');
     assert.equal((await post({ list: 'toread', action: 'add', url: 'javascript:alert(1)' })).status, 400, 'only web addresses');
     assert.equal((await post({ list: 'bad', action: 'add', url: pageUrl })).status, 400);
+    // A sign-in popup (window.open) keeps its opener alive: it posts back to window.opener and
+    // closes, and the view returns to the opener.
+    const pageCount = async () => (await (await fetch(`http://127.0.0.1:${BR_CDP}/json/list`)).json()).filter((t) => t.type === 'page').length;
+    await page.mouse.click(...(await at(70, 320)));
+    await untilAsync(async () => reported.msg === 'signed-in', `the popup posts to its opener (got ${reported.msg})`);
+    await untilAsync(async () => (await pageCount()) === 1 && (await addr.inputValue()) === pageUrl, 'the popup closed and the view is back on the opener');
+    const before = await frames();
+    await page.mouse.click(...(await at(70, 70)));
+    await untilAsync(async () => (await frames()) > before, 'the opener streams again');
     // One tab: a page opened by target=_blank takes the view, and the old one is closed.
     await page.mouse.click(...(await at(50, 272)));
     await untilAsync(async () => (await addr.inputValue()) === `${pageUrl}popup`, 'a popup takes the view');
