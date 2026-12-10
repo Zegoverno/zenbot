@@ -170,6 +170,9 @@ const cardsPlugin = {
   contributes: { games: [{ id: 'solitaire', title: 'Solitaire', description: 'Patience.', ui: 'ui://zencards/app' }] },
 };
 const installedPlugins = [fxPlugin];
+// The kernel's version (GET /api/version) and the upgrades asked for (POST /api/upgrade).
+let kernelVersion = { running: 'aaa1111', latest: 'aaa1111', behind: 0, available: false };
+let upgrades = 0;
 const openerDefaults = {};
 const market = [
   { name: 'zenfx', title: 'Fixture', description: 'A test plugin.', version: '0.0.9', update_available: false, kernel: ['files:read'], contributes: ['views', 'openers', 'games', 'commands'] },
@@ -226,6 +229,8 @@ const kernel = createServer(async (req, res) => {
     res.on('close', () => eventClients.delete(res));
     return;
   }
+  if (r === 'GET /api/version') return json(res, kernelVersion);
+  if (r === 'POST /api/upgrade') { upgrades++; return json(res, { started: true }); }
   if (r === 'GET /api/board') {
     // Archived sessions (a plain one and a job, like vault-sync) come only when asked for; job runs
     // are left out with jobs=false.
@@ -2125,6 +2130,24 @@ try {
   assert.equal(await page.locator('iframe').count(), 0);
   await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await page.getByRole('textbox', { name: 'Markdown source' }).waitFor();
+
+  // The version watch: nothing on a first visit; after a restart onto a new version, one notice; while
+  // main is ahead, an Update notice once per running version (it starts the upgrade).
+  const toast = page.locator('.toast');
+  assert.equal(await page.evaluate(() => localStorage.getItem('zen.version.seen')), 'aaa1111', 'the first visit only notes the version');
+  kernelVersion = { running: 'bbb2222', latest: 'ccc3333', behind: 2, available: true };
+  await page.reload();
+  await toast.getByText('zenbot updated to bbb2222').waitFor();
+  await toast.getByRole('button', { name: "What's new" }).click();
+  await page.getByRole('heading', { name: 'Updates' }).first().waitFor();
+  await page.reload();
+  await toast.getByText('zenbot update available: 2 new changes').waitFor();
+  await toast.getByRole('button', { name: 'Update', exact: true }).click();
+  await toast.getByText('Updating: zenbot restarts once no session is working').waitFor();
+  assert.equal(upgrades, 1, 'Update starts the upgrade');
+  await page.reload();
+  await page.waitForTimeout(800);
+  assert.equal(await toast.getByText(/update available/).count(), 0, 'told once per running version');
 
   assert.deepEqual(errors, []);
   console.log('zen e2e: all passed');

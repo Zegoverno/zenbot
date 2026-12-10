@@ -38,6 +38,7 @@
   import Icon from './Icon.svelte';
   import { ICONS } from './icons.ts';
   import { commands as registerCommands, ui, install, setPanes, focusPane, focused, toggleFocus, toggleSide, filesPanel, cursorRow, moveCursor, pressCursor, findCursor, GOTO, type PanelKind } from './keys.svelte.ts';
+  import { watchVersion } from './version.ts';
   import { app, start, pickTab, openTab, openSession, closeChat, showFile, split as isSplit, tabOn, notice, setAgent, closeBrowserOnPhone } from './app.svelte.ts';
   import { me, board, agents, agentOf, kids, loadKid, loadMe, loadBoard, loadArchived, moveArchived, loadAgents, loadModels, waitingCount, findSession, type Session } from './live.svelte.ts';
   import { chat, findView, games, loadPlugins, panel, plugins, views as pluginViews } from './plugins.svelte.ts';
@@ -354,6 +355,7 @@
     const fit = () => (app.narrow = mq.matches);
     fit();
     void start();
+    const stopVersion = watchVersion();
     void loadPlugins();
     void loadMe();
     void loadAgents();
@@ -392,6 +394,7 @@
       uninstall();
       offs.forEach((off) => off());
       stopLive();
+      stopVersion();
       mq.removeEventListener('change', fit);
       sys.removeEventListener('change', sysFit);
       removeEventListener('zen-theme', sync);
@@ -605,7 +608,7 @@
 {/if}
 
 {#if app.notice}
-  <div class="toast" role="status">{app.notice}{#if app.undo}<button onclick={() => { app.undo?.(); notice(''); }}>Undo</button>{/if}</div>
+  <div class="toast" role="status">{app.notice}{#if app.undo}<button onclick={() => { const run = app.undo; notice(''); run?.(); }}>{app.undoLabel}</button>{/if}</div>
 {/if}
 
 <style>
