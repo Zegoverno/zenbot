@@ -32,7 +32,7 @@ and where things are; each module's header comment is its design note.
 5. **Docs:** fix MAP.md, INSTALL.md or this file in the same branch when your change makes them
    wrong, and the module's header comment when what it does changes. The code wins.
 6. **Ship:** one concern per commit (the subject says what, the body why); push, open a pull
-   request, merge when `scripts/check.sh` passes (CI runs the same). `scripts/eval.sh` compares
+   request, merge when `scripts/check.sh` passes (CI runs the same, split into a web and a rust job that run only when their side changed). `scripts/eval.sh` compares
    harness versions when a prompt, tool or engine change needs evidence; it never blocks.
 
 ## Conventions

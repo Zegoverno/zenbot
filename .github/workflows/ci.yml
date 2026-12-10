@@ -1,6 +1,8 @@
-# One job: scripts/check.sh (the web app's checks, build, unit tests, clippy, end-to-end scenarios),
-# exactly as it runs locally. A safety net, not a release pipeline: upgrades build from the checkout
-# (scripts/upgrade.sh).
+# Two jobs in parallel, each only when its side changed: web (the marketplace self-test, the web app's
+# types, unit and browser tests) and rust (build, unit tests, clippy with warnings as errors, the
+# kernel's end-to-end scenarios); both are scripts/check.sh, split with --web and --rust. `check`, the
+# required status, passes when every job that ran passed (a skipped side counts as passed).
+# workflow_dispatch runs both.
 name: ci
 
 on:
@@ -15,14 +17,40 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      web: ${{ steps.diff.outputs.web }}
+      rust: ${{ steps.diff.outputs.rust }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then echo web=true >>"$GITHUB_OUTPUT"; echo rust=true >>"$GITHUB_OUTPUT"; exit 0; fi
+          files=$(git diff --name-only "$BASE"...HEAD)
+          printf '%s\n' "$files"
+          # The workflow and check.sh run both sides; docs alone run none.
+          both='^(\.github/workflows/ci\.yml|scripts/check\.sh)$'
+          web='^(web/|marketplace/|scripts/marketplace-)'
+          none='(^docs/|\.md$|^LICENSE$|^\.github/(pull_request_template\.md|workflows/marketplace\.yml)$)'
+          w=false; r=false
+          if grep -Eq "$both" <<<"$files"; then w=true; r=true; fi
+          if grep -Eq "$web" <<<"$files"; then w=true; fi
+          if grep -Ev "$web" <<<"$files" | grep -Ev "$none" | grep -q .; then r=true; fi
+          echo "web=$w" >>"$GITHUB_OUTPUT"; echo "rust=$r" >>"$GITHUB_OUTPUT"
+          echo "web=$w rust=$r"
+
+  web:
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, 2026-10-09
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
@@ -31,9 +59,33 @@ jobs:
       - name: Chromium for the web app's end-to-end tests (Playwright)
         working-directory: web
         run: npm ci --no-audit --no-fund && npx playwright install --with-deps chromium
+      - name: Marketplace self-test, web types, unit and browser tests (scripts/check.sh --web)
+        run: scripts/check.sh --web
+
+  rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, 2026-10-09
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Tools for the end-to-end scenarios
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends jq poppler-utils python3 bubblewrap passt
       - name: Let the agent sandbox make user namespaces (Ubuntu 24.04's AppArmor restricts them)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Build, tests, clippy, end-to-end (scripts/check.sh)
-        run: CARGO_BUILD_JOBS=4 scripts/check.sh
+      - name: Build, tests, clippy, end-to-end (scripts/check.sh --rust)
+        run: CARGO_BUILD_JOBS=4 scripts/check.sh --rust
+
+  check:
+    needs: [changes, web, rust]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for r in $RESULTS; do case $r in success|skipped) ;; *) exit 1 ;; esac; done
