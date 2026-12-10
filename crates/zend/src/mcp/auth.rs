@@ -29,6 +29,9 @@ pub struct OAuthConfig {
     pub(super) client_secret: Option<String>,
     /// Scopes a login asks for when the server doesn't say.
     pub(super) scope: Option<String>,
+    /// A public https address serving zenbot's client metadata document (login.rs): with an
+    /// authorization server that accepts those, it is the client id (no registration).
+    pub(super) client_metadata_url: Option<String>,
     /// `grant` set: client credentials or enterprise-managed authorization instead of a sign-in
     /// (ext_auth.rs).
     pub(super) grant: Option<super::ext_auth::Grant>,
@@ -40,6 +43,13 @@ pub(super) fn checked_url(text: &str, what: &str) -> Result<reqwest::Url> {
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     anyhow::ensure!(url.scheme() == "https" || (url.scheme() == "http" && local), "{what} requires HTTPS (HTTP is allowed on loopback only)");
     anyhow::ensure!(url.username().is_empty() && url.password().is_none() && url.fragment().is_none(), "{what} must not contain credentials or fragments");
+    Ok(url)
+}
+
+/// A client metadata document's address: https with a path (the authorization server fetches it).
+pub(super) fn client_metadata_address(text: &str, what: &str) -> Result<reqwest::Url> {
+    let url = checked_url(text, what)?;
+    anyhow::ensure!(url.scheme() == "https" && url.path() != "/", "{what} must be an https address with a path");
     Ok(url)
 }
 
@@ -56,8 +66,10 @@ impl OAuthConfig {
             refresh_token: field("refresh_token"),
             client_secret: field("client_secret"),
             scope: field("scope"),
+            client_metadata_url: field("client_metadata_url"),
             grant,
         };
+        if let Some(url) = &cfg.client_metadata_url { client_metadata_address(url, "oauth.client_metadata_url")?; }
         if cfg.refresh_token.is_some() {
             let url = cfg.token_url.as_deref().context("oauth with a refresh_token needs token_url and client_id")?;
             checked_url(url, "oauth.token_url")?;

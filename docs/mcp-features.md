@@ -46,7 +46,7 @@ what that work had committed when this table was written.
 | Protected Resource Metadata (RFC 9728), authorization server metadata (RFC 8414 / OpenID), PKCE S256, resource indicator (RFC 8707) | done (*other work*) | `mcp/login.rs`, from `zen mcp login` / the web app. |
 | `iss` in the authorization response checked against the recorded issuer (RFC 9207) | done | |
 | `application_type` on registration | done | `native`, retried without it for servers that refuse it. |
-| Client ID Metadata Documents (the current registration mechanism) | not done (*other work*) | Today: a client the owner put in `mcp.json`, one an earlier login registered, or dynamic registration. |
+| Client ID Metadata Documents (the current registration mechanism) | done | Used when the authorization server supports them and zenbot has a public https address for its document (`oauth.client_metadata_url`, or `ZEN_MCP_CLIENT_METADATA_URL` for all); the kernel serves it, unauthenticated, at `/mcp/client-metadata.json`. Order: a client in `mcp.json`, one an earlier login registered, the document, dynamic registration. |
 | Dynamic Client Registration (deprecated, kept as the fallback) | done | Not extended. |
 | Credentials bound to the issuer that issued them | partial (*other work*) | A login's client is reused only for the same issuer; tokens are bound to the server's URL. |
 | Scope step-up on `403 insufficient_scope` | not done | The owner signs in again. |

@@ -365,7 +365,12 @@ async fn serve() -> Result<()> {
         .route_layer(middleware::from_fn(live::after_write))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth));
 
-    let router = Router::new().route("/health", get(health)).nest("/api", api).with_state(app);
+    let router = Router::new().route("/health", get(health))
+        // Public by design: an authorization server fetches it to learn who zenbot is (mcp/login.rs).
+        .route(mcp::DOCUMENT_PATH, get(|| async {
+            match mcp::client_metadata().await { Some(document) => Json(document).into_response(), None => StatusCode::NOT_FOUND.into_response() }
+        }))
+        .nest("/api", api).with_state(app);
 
     // Localhost only unless ZEN_BIND says otherwise: anyone with the token can run commands.
     let bind = std::env::var("ZEN_BIND").ok().filter(|b| !b.trim().is_empty()).unwrap_or_else(|| "127.0.0.1".into());

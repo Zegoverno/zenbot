@@ -100,7 +100,7 @@ mod runtime;
 pub(crate) use catalog::{api_catalog, api_complete, api_prompt, api_read, api_skill_approval, api_skill_load, find_section as skills_find_section, load_named as skills_load_named};
 pub(crate) use connectors::{api_add, api_call, api_detail, api_list, api_remove, api_resource, api_set_tool};
 pub(crate) use discovery::api_discover;
-pub(crate) use login::{finish as login_finish, start as login_start};
+pub(crate) use login::{finish as login_finish, start as login_start, DOCUMENT_PATH};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServerConfig {
@@ -1321,6 +1321,14 @@ pub async fn status() -> Value {
 async fn server_config(name: &str) -> Option<ServerConfig> {
     refresh().await;
     REGISTRY.lock().await.servers.get(name).map(|s| s.cfg.clone())
+}
+
+/// The address of zenbot's client metadata document the kernel serves at `login::DOCUMENT_PATH`:
+/// the kernel-wide `ZEN_MCP_CLIENT_METADATA_URL`, else one a server's `oauth` names.
+pub(crate) async fn client_metadata() -> Option<Value> {
+    refresh().await;
+    let configured: Vec<String> = REGISTRY.lock().await.servers.values().filter_map(|s| s.cfg.oauth.as_ref()?.client_metadata_url.clone()).collect();
+    login::document_for(std::env::var("ZEN_MCP_CLIENT_METADATA_URL").ok().into_iter().chain(configured))
 }
 
 /// After a login: drop the server's cached token and connection, and retry it at once.

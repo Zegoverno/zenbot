@@ -7,8 +7,12 @@
 //! the 401's `resource_metadata` or the well-known path) names the authorization server; its
 //! metadata (RFC 8414 or OpenID discovery) must match its issuer and offer PKCE S256. The client is
 //! the one the owner put in mcp.json, the one an earlier login registered, or a new one registered
-//! dynamically (RFC 7591, a native app with a loopback redirect). A server that signs in by
-//! `oauth.grant` has no login. Authorization code with PKCE and the resource indicator (RFC 8707); the returned `iss` is checked (RFC 9207). The resulting
+//! dynamically (RFC 7591, a native app with a loopback redirect). When the authorization server
+//! supports Client ID Metadata Documents and zenbot has a public https address for its own
+//! (`oauth.client_metadata_url` or `ZEN_MCP_CLIENT_METADATA_URL`, served at `DOCUMENT_PATH`), that
+//! address is the client id and registration is skipped. A server that signs in by `oauth.grant`
+//! has no login. Authorization code with PKCE and
+//! the resource indicator (RFC 8707); the returned `iss` is checked (RFC 9207). The resulting
 //! credentials are stored by auth.rs, bound to the server's URL.
 //!
 //! Only the owner can start or finish a login (the API's token); a flow lives 10 minutes in memory,
@@ -28,6 +32,9 @@ use super::auth;
 
 /// The redirect URI a login registers and sends: fixed, so a hand-registered app can name it.
 pub(crate) const REDIRECT: &str = "http://127.0.0.1:33418/callback";
+/// Where the kernel serves zenbot's client metadata document (unauthenticated, outside `/api`): the
+/// owner exposes it over https and names that address in `ZEN_MCP_CLIENT_METADATA_URL`.
+pub(crate) const DOCUMENT_PATH: &str = "/mcp/client-metadata.json";
 const FLOW_TTL: Duration = Duration::from_secs(600);
 
 struct Flow {
@@ -126,6 +133,25 @@ async fn authorization_server(issuer: &str) -> Result<Value> {
     bail!("no metadata found for the authorization server {}", url.host_str().unwrap_or(""))
 }
 
+/// The client metadata document (an OAuth Client ID Metadata Document) for `url`, which is its
+/// own client_id: a native app with the fixed redirect and no secret.
+fn document(url: &str) -> Value {
+    json!({ "client_id": url, "client_name": "zenbot", "redirect_uris": [REDIRECT], "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"], "token_endpoint_auth_method": "none", "application_type": "native" })
+}
+
+/// The document for the first of the addresses that is a valid one served at `DOCUMENT_PATH`.
+pub(super) fn document_for(urls: impl IntoIterator<Item = String>) -> Option<Value> {
+    urls.into_iter().find(|u| auth::client_metadata_address(u, "client metadata address").is_ok_and(|p| p.path() == DOCUMENT_PATH)).map(|u| document(&u))
+}
+
+/// The address to use as client id: the server's own `oauth.client_metadata_url`, else the
+/// kernel-wide `ZEN_MCP_CLIENT_METADATA_URL`; None when it isn't a valid public https address.
+fn client_metadata_url(oauth: Option<&auth::OAuthConfig>, kernel_wide: Option<String>) -> Option<String> {
+    oauth.and_then(|o| o.client_metadata_url.clone()).or(kernel_wide.filter(|u| !u.trim().is_empty()).map(|u| u.trim().to_string()))
+        .filter(|u| auth::client_metadata_address(u, "the client metadata address").is_ok())
+}
+
 /// Register zenbot as a native client with the loopback redirect.
 async fn register(endpoint: &str) -> Result<(String, Option<String>)> {
     let url = auth::checked_url(endpoint, "registration_endpoint")?;
@@ -159,10 +185,10 @@ fn challenge(verifier: &str) -> String {
 /// Start a login: `{flow, authorize_url, auth_server}`. The owner opens the URL in a browser.
 pub(crate) async fn start(server: &str) -> Result<Value> {
     let cfg = super::server_config(server).await.with_context(|| format!("no MCP server named `{server}` in mcp.json"))?;
-    start_with(&cfg).await
+    start_with(&cfg, std::env::var("ZEN_MCP_CLIENT_METADATA_URL").ok()).await
 }
 
-async fn start_with(cfg: &super::ServerConfig) -> Result<Value> {
+async fn start_with(cfg: &super::ServerConfig, kernel_wide_metadata_url: Option<String>) -> Result<Value> {
     let server = cfg.name.as_str();
     anyhow::ensure!(cfg.oauth.as_ref().is_none_or(|o| o.grant.is_none()),
         "`{server}` gets its access from `oauth.grant` in mcp.json (no person signs in); there is nothing to log in to");
@@ -176,10 +202,14 @@ async fn start_with(cfg: &super::ServerConfig) -> Result<Value> {
     let meta = authorization_server(&issuer).await?;
     let oauth = cfg.oauth.as_ref();
     let earlier = auth::registration(server, &issuer);
-    let (client_id, client_secret) = match (oauth.and_then(|o| o.client_id.clone()), earlier) {
-        (Some(id), _) => (id, oauth.and_then(|o| o.client_secret.clone())),
-        (None, Some(found)) => found,
-        (None, None) => match meta["registration_endpoint"].as_str() {
+    // Configured client, then one an earlier login made, then a metadata document the server
+    // supports (the current mechanism), then dynamic registration (deprecated).
+    let cimd = client_metadata_url(oauth, kernel_wide_metadata_url).filter(|_| meta["client_id_metadata_document_supported"] == true);
+    let (client_id, client_secret) = match (oauth.and_then(|o| o.client_id.clone()), earlier, cimd) {
+        (Some(id), _, _) => (id, oauth.and_then(|o| o.client_secret.clone())),
+        (None, Some(found), _) => found,
+        (None, None, Some(document_url)) => (document_url, None),
+        (None, None, None) => match meta["registration_endpoint"].as_str() {
             Some(endpoint) => register(endpoint).await?,
             None => bail!("{} doesn't register apps automatically: register one there with the redirect URI {REDIRECT}, then put its client_id (and client_secret) under `oauth` for `{server}` in mcp.json",
                 reqwest::Url::parse(&issuer).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or(issuer.clone())),
@@ -266,16 +296,76 @@ mod tests {
             verifier: "v".into(), state: "st".into(), scope: None, iss_required, started: Instant::now() }
     }
 
+    /// A resource that asks for sign-in, and the authorization server behind it: `cimd` says whether
+    /// it takes metadata documents; it also registers clients (as `dcr-client`).
+    async fn stand_in(cimd: bool) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::{http::StatusCode, response::IntoResponse, routing::{get, post}, Json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let challenge = format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"");
+        let prm = json!({"resource": format!("{base}/mcp"), "authorization_servers": [base], "scopes_supported": ["files:read"]});
+        let mut meta = json!({"issuer": base, "authorization_endpoint": format!("{base}/authorize"), "token_endpoint": format!("{base}/token"),
+            "registration_endpoint": format!("{base}/register"), "code_challenge_methods_supported": ["S256"]});
+        if cimd { meta["client_id_metadata_document_supported"] = json!(true); }
+        let app = axum::Router::new()
+            .route("/mcp", post(move || { let c = challenge.clone(); async move { (StatusCode::UNAUTHORIZED, [("www-authenticate", c)]).into_response() } }))
+            .route("/.well-known/oauth-protected-resource/mcp", get(move || async move { Json(prm) }))
+            .route("/.well-known/oauth-authorization-server", get(move || async move { Json(meta) }))
+            .route("/register", post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["application_type"], "native");
+                Json(json!({"client_id": "dcr-client"}))
+            }));
+        (base, tokio::spawn(async move { let _ = axum::serve(listener, app).await; }))
+    }
+
     fn config(name: &str, base: &str, oauth: Value) -> super::super::ServerConfig {
         let (configs, problems) = super::super::parse_config(&json!({"mcpServers": {name: {"url": format!("{base}/mcp"), "oauth": oauth}}}).to_string());
         assert!(problems.is_empty(), "{problems:?}");
         configs[0].clone()
     }
 
+    fn client_of(started: &Value) -> String {
+        let url = reqwest::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
+        url.query_pairs().find(|(k, _)| k == "client_id").unwrap().1.into_owned()
+    }
+
+    const DOCUMENT_URL: &str = "https://zen.example.com/mcp/client-metadata.json";
+
+    #[tokio::test]
+    async fn the_metadata_document_is_the_client_when_the_server_takes_it_and_registration_when_not() {
+        let (base, task) = stand_in(true).await;
+        // From the server's own config, or kernel-wide; the server supports documents.
+        let own = config("cimd-own", &base, json!({"client_metadata_url": DOCUMENT_URL}));
+        assert_eq!(client_of(&start_with(&own, None).await.unwrap()), DOCUMENT_URL);
+        let plain = config("cimd-wide", &base, json!({}));
+        assert_eq!(client_of(&start_with(&plain, Some(DOCUMENT_URL.into())).await.unwrap()), DOCUMENT_URL);
+        // No address of ours: registration, as before. An address that isn't public https is ignored.
+        assert_eq!(client_of(&start_with(&plain, None).await.unwrap()), "dcr-client");
+        assert_eq!(client_of(&start_with(&plain, Some("http://127.0.0.1/mcp/client-metadata.json".into())).await.unwrap()), "dcr-client");
+        // A client the owner configured comes first.
+        let hand = config("cimd-hand", &base, json!({"client_id": "mine", "client_metadata_url": DOCUMENT_URL}));
+        assert_eq!(client_of(&start_with(&hand, None).await.unwrap()), "mine");
+        task.abort();
+        let (base, task) = stand_in(false).await;
+        let own = config("cimd-unsupported", &base, json!({"client_metadata_url": DOCUMENT_URL}));
+        assert_eq!(client_of(&start_with(&own, None).await.unwrap()), "dcr-client", "a server without support gets registration");
+        task.abort();
+        assert!(super::super::auth::OAuthConfig::parse(&json!({"client_metadata_url": "http://zen.example.com/x"}), &[], &mut Vec::new()).is_err(), "https only");
+    }
+
+    #[test]
+    fn the_metadata_document_names_zenbot_as_a_native_public_client() {
+        let doc = document_for([DOCUMENT_URL.to_string()]).expect("served at the fixed path");
+        assert_eq!(doc, json!({"client_id": DOCUMENT_URL, "client_name": "zenbot", "redirect_uris": [REDIRECT],
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "none", "application_type": "native"}));
+        assert!(document_for(["https://zen.example.com/elsewhere.json".to_string(), "http://zen.example.com/mcp/client-metadata.json".to_string()]).is_none(), "its own address, over https");
+        assert_eq!(document_for(["not a url".to_string(), DOCUMENT_URL.to_string()]).unwrap()["client_id"], DOCUMENT_URL);
+    }
+
     #[tokio::test]
     async fn a_grant_server_has_no_login() {
         let cfg = config("grant-login", "https://mcp.example.com", json!({"grant": "client_credentials", "client_id": "zen", "client_secret": "s"}));
-        let error = start_with(&cfg).await.unwrap_err().to_string();
+        let error = start_with(&cfg, None).await.unwrap_err().to_string();
         assert!(error.contains("oauth.grant") && error.contains("nothing to log in to"), "{error}");
     }
 
