@@ -66,13 +66,13 @@ struct ServerSwitches {
 }
 
 #[derive(Default)]
-struct Switches {
+pub(super) struct Switches {
     /// The file is there but isn't what it should be.
     broken: bool,
     servers: HashMap<String, ServerSwitches>,
 }
 
-fn read_switches() -> Switches {
+pub(super) fn read_switches() -> Switches {
     let text = match std::fs::read_to_string(switches_path()) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Switches::default(),
@@ -118,6 +118,12 @@ pub(super) fn switched(server: &Server, tools: Vec<ToolEntry>) -> Vec<ToolEntry>
     }
     let sw = read_switches();
     tools.into_iter().filter(|t| is_on(&sw, &server.cfg.name, t)).collect()
+}
+
+/// Whether the owner left the tool on in Settings (the same rule `switched` applies): what a
+/// session's own selection can only narrow (selection.rs).
+pub(super) fn is_global_on(server: &Server, sw: &Switches, t: &ToolEntry) -> bool {
+    server.agent.is_some() || server.cfg.plugin.is_some() || is_on(sw, &server.cfg.name, t)
 }
 
 /// Write a file the owner alone reads, through a temporary file in the same folder.
@@ -423,6 +429,13 @@ pub(crate) async fn api_call(State(app): State<AppState>, UrlPath(name): UrlPath
             Some(id)
         }
     };
+    // A tool the session turned off is refused here too: an app in the chat is part of the session.
+    if let Some(id) = session {
+        let selection = super::selection::load(&app.db, id).await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        if selection.tool_off(&name, &b.tool) {
+            return Err(err(StatusCode::FORBIDDEN, selection.refusal(&name, Some(&b.tool))));
+        }
+    }
     let (conn, tools) = server.ensure().await.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
     let Some(tool) = tools.iter().find(|t| t.name == b.tool && super::service_method(&t.name).is_none()) else {
         return Err(err(StatusCode::NOT_FOUND, format!("`{name}` has no tool `{}` that is on", b.tool)));

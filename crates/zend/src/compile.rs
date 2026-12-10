@@ -234,16 +234,24 @@ async fn load_envelope(db: &SqlitePool, hash: &str) -> Result<Option<Envelope>, 
     Ok(row.map(|r| Envelope { hash: r.get("hash"), system: r.get("system"), tools: r.get("tools") }))
 }
 
-/// The turn context sent after the prompt: the date, only when it differs from the last one this
-/// session was given (goose's turn-context message, deduplicated). None when nothing changed.
-pub fn turn_context(blocks: &[Block], today: &str) -> Option<String> {
-    let text = format!("<turn_context>\nToday is {today}.\n</turn_context>");
+/// The turn context sent after the prompt: the date and, when the session turned off MCP servers
+/// or tools, one line saying which (`mcp`, mcp/selection.rs), only when it differs from the last
+/// one this session was given (goose's turn-context message, deduplicated). None when nothing
+/// changed. A session that never narrowed MCP gets the date line alone, as before.
+pub fn turn_context(blocks: &[Block], today: &str, mcp: &crate::mcp::Selection) -> Option<String> {
     let last = blocks
         .iter()
         .rev()
         .filter(|b| b.kind == "message" && b.payload["role"] == "user")
         .find_map(|b| b.payload["context"].as_str());
-    if last == Some(text.as_str()) {
+    let note = crate::mcp::selection_note(mcp, last);
+    let text = match note {
+        Some(note) => format!("<turn_context>\nToday is {today}.\n{note}\n</turn_context>"),
+        None => format!("<turn_context>\nToday is {today}.\n</turn_context>"),
+    };
+    // A retraction already given today isn't followed by the plain date line again.
+    let retracted = last.is_some_and(|l| l.contains(&format!("{}everything on", crate::mcp::SELECTION_MARK)) && l.contains(&format!("Today is {today}.")));
+    if last == Some(text.as_str()) || (retracted && !text.contains(crate::mcp::SELECTION_MARK)) {
         None
     } else {
         Some(text)
@@ -349,12 +357,38 @@ mod tests {
 
     #[test]
     fn turn_context_only_when_it_changed() {
+        let none = crate::mcp::Selection::default();
         let mut blocks = vec![msg(1, "user", json!("hi"))];
-        let first = turn_context(&blocks, "2026-10-05 (Monday)").expect("first turn gets the date");
+        let first = turn_context(&blocks, "2026-10-05 (Monday)", &none).expect("first turn gets the date");
         assert_eq!(first, "<turn_context>\nToday is 2026-10-05 (Monday).\n</turn_context>", "unchanged format: earlier turns' context stays comparable");
         blocks[0].payload["context"] = json!(first);
-        assert_eq!(turn_context(&blocks, "2026-10-05 (Monday)"), None, "nothing changed: nothing to add");
-        assert!(turn_context(&blocks, "2026-10-06 (Tuesday)").unwrap().contains("2026-10-06"));
+        assert_eq!(turn_context(&blocks, "2026-10-05 (Monday)", &none), None, "nothing changed: nothing to add");
+        assert!(turn_context(&blocks, "2026-10-06 (Tuesday)", &none).unwrap().contains("2026-10-06"));
+    }
+
+    #[test]
+    fn a_change_of_the_mcp_selection_is_told_once_and_retracted_once() {
+        let mut off = crate::mcp::Selection::default();
+        off.servers.insert("x".into());
+        off.tools.insert("y".into(), ["tool".to_string()].into());
+        let none = crate::mcp::Selection::default();
+        let day = "2026-10-05 (Monday)";
+        let mut blocks = vec![msg(1, "user", json!("hi"))];
+        let plain = turn_context(&blocks, day, &none).unwrap();
+        blocks[0].payload["context"] = json!(plain);
+        // Narrowed: the next turn says so; the one after, nothing.
+        let told = turn_context(&blocks, day, &off).expect("a change is told");
+        assert_eq!(told, "<turn_context>\nToday is 2026-10-05 (Monday).\nMCP for this session: `x` off; `y_tool` off\n</turn_context>");
+        blocks.push(msg(2, "user", json!("again")));
+        blocks[1].payload["context"] = json!(told);
+        assert_eq!(turn_context(&blocks, day, &off), None);
+        // Cleared: told once that everything is on, then nothing.
+        let cleared = turn_context(&blocks, day, &none).expect("the end of a narrowing is told");
+        assert!(cleared.contains("MCP for this session: everything on"), "{cleared}");
+        blocks.push(msg(3, "user", json!("more")));
+        blocks[2].payload["context"] = json!(cleared);
+        assert_eq!(turn_context(&blocks, day, &none), None);
+        assert!(!turn_context(&blocks, "2026-10-06 (Tuesday)", &none).unwrap().contains("everything on"), "the retraction isn't repeated with every new day");
     }
 
     /// The prefix-invariance property (goose's test): as a session grows, each turn's history

@@ -376,12 +376,18 @@ If a question goes unanswered, take your recommended option and say it was an as
         "find_skills" | "load_skill" => {
             // A connector's skill is `mcp:<server>:<uri>` (mcp/catalog.rs): its own load, never a local folder's.
             if name == "load_skill" && args["name"].as_str().is_some_and(|n| n.starts_with("mcp:")) {
-                let (content, is_error) = crate::mcp::skills_load_named(who, args["name"].as_str().unwrap_or(""), args["file"].as_str()).await;
+                let sel = match crate::mcp::session_selection(&app.db, session).await {
+                    Ok(s) => s,
+                    Err(e) => return out(format!("{e:#}"), true),
+                };
+                let (content, is_error) = crate::mcp::skills_load_named(who, &sel, args["name"].as_str().unwrap_or(""), args["file"].as_str()).await;
                 return out(content, is_error);
             }
             let (mut content, is_error) = crate::skills::run_tool(&app.db, session, &who.skill_roots(), name, args).await;
             if name == "find_skills" {
-                if let Some(more) = crate::mcp::skills_find_section(who, args["query"].as_str().unwrap_or("")).await {
+                // A selection that can't be read leaves the connectors' skills out (fail closed).
+                let sel = crate::mcp::session_selection(&app.db, session).await.ok();
+                if let Some(more) = match &sel { Some(sel) => crate::mcp::skills_find_section(who, sel, args["query"].as_str().unwrap_or("")).await, None => None } {
                     content = format!("{content}\n\n{more}");
                 }
             }

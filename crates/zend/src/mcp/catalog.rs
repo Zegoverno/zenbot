@@ -37,7 +37,7 @@
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use axum::extract::Path as UrlPath;
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use base64::Engine;
@@ -46,8 +46,10 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::connectors::{bad, err, global, write_atomic};
+use super::selection::Selection;
 use super::{config_path, Conn, Server, ServerConfig, REGISTRY};
 use crate::api::ApiResult;
+use crate::AppState;
 
 /// Pages followed for one list, and items kept from it.
 const MAX_PAGES: usize = 20;
@@ -212,11 +214,13 @@ async fn catalog_of(server: &Arc<Server>) -> Value {
 
 /// `GET /api/mcp/catalog`: every connector's catalog (each connects, at most `BUDGET`; one that
 /// can't be reached says why).
-pub(crate) async fn api_catalog() -> Json<Value> {
+pub(crate) async fn api_catalog(State(app): State<AppState>, Query(q): Query<CatalogQuery>) -> ApiResult<Json<Value>> {
+    // With `?session=`, the connectors that session turned off aren't offered (selection.rs).
+    let selection = super::selection::of(&app, q.session.as_deref()).await?;
     super::refresh().await;
     let servers: Vec<Arc<Server>> = {
         let reg = REGISTRY.lock().await;
-        let mut v: Vec<_> = reg.servers.values().filter(|s| s.cfg.plugin.is_none() && s.agent.is_none()).cloned().collect();
+        let mut v: Vec<_> = reg.servers.values().filter(|s| s.cfg.plugin.is_none() && s.agent.is_none() && !selection.server_off(&s.cfg.name)).cloned().collect();
         v.sort_by(|a, b| a.cfg.name.cmp(&b.cfg.name));
         v
     };
@@ -230,7 +234,12 @@ pub(crate) async fn api_catalog() -> Json<Value> {
         }
     }))
     .await;
-    Json(json!({ "servers": listed }))
+    Ok(Json(json!({ "servers": listed })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CatalogQuery {
+    session: Option<String>,
 }
 
 // ---------- the server for a route ----------
@@ -256,6 +265,8 @@ fn upstream(e: impl std::fmt::Display) -> crate::api::ApiError {
 #[derive(Deserialize)]
 pub(crate) struct PromptBody {
     name: String,
+    /// The session the chat is in: what it turned off (selection.rs) is refused.
+    session: Option<String>,
     #[serde(default)]
     arguments: Map<String, Value>,
 }
@@ -308,7 +319,8 @@ fn prompt_text(messages: &[(String, String)]) -> String {
 }
 
 /// `POST …/servers/{name}/prompts/get` `{ name, arguments }` → `{ description, messages, text }`.
-pub(crate) async fn api_prompt(UrlPath(server_name): UrlPath<String>, Json(b): Json<PromptBody>) -> ApiResult<Json<Value>> {
+pub(crate) async fn api_prompt(State(app): State<AppState>, UrlPath(server_name): UrlPath<String>, Json(b): Json<PromptBody>) -> ApiResult<Json<Value>> {
+    super::selection::check(&app, b.session.as_deref(), &server_name).await?;
     if b.name.is_empty() || b.name.len() > 200 {
         return Err(bad("not a prompt name"));
     }
@@ -333,6 +345,8 @@ pub(crate) async fn api_prompt(UrlPath(server_name): UrlPath<String>, Json(b): J
 
 #[derive(Deserialize)]
 pub(crate) struct ReadBody {
+    /// The session the chat is in: what it turned off (selection.rs) is refused.
+    session: Option<String>,
     uri: Option<String>,
     template: Option<String>,
     #[serde(default)]
@@ -415,7 +429,8 @@ fn template_variables(template: &str) -> Vec<String> {
 
 /// `POST …/servers/{name}/resources/read` `{ uri }` or `{ template, arguments }` →
 /// `{ uri, contents, text }`, `text` being the block the chat sends: external content, marked so.
-pub(crate) async fn api_read(UrlPath(server_name): UrlPath<String>, Json(b): Json<ReadBody>) -> ApiResult<Json<Value>> {
+pub(crate) async fn api_read(State(app): State<AppState>, UrlPath(server_name): UrlPath<String>, Json(b): Json<ReadBody>) -> ApiResult<Json<Value>> {
+    super::selection::check(&app, b.session.as_deref(), &server_name).await?;
     let uri = match (&b.uri, &b.template) {
         (Some(u), None) => u.clone(),
         (None, Some(t)) if t.len() <= 2048 => expand(t, &string_arguments(&b.arguments)?).map_err(bad)?,
@@ -459,6 +474,8 @@ pub(crate) async fn api_read(UrlPath(server_name): UrlPath<String>, Json(b): Jso
 
 #[derive(Deserialize)]
 pub(crate) struct CompleteBody {
+    /// The session the chat is in: what it turned off (selection.rs) is refused.
+    session: Option<String>,
     /// `{ "type": "ref/prompt", "name" }` or `{ "type": "ref/resource", "uri": <template> }`.
     r#ref: Value,
     argument: Value,
@@ -468,7 +485,8 @@ pub(crate) struct CompleteBody {
 }
 
 /// `POST …/servers/{name}/complete` → `{ supported, values, total, has_more }`.
-pub(crate) async fn api_complete(UrlPath(server_name): UrlPath<String>, Json(b): Json<CompleteBody>) -> ApiResult<Json<Value>> {
+pub(crate) async fn api_complete(State(app): State<AppState>, UrlPath(server_name): UrlPath<String>, Json(b): Json<CompleteBody>) -> ApiResult<Json<Value>> {
+    super::selection::check(&app, b.session.as_deref(), &server_name).await?;
     let server = global(&server_name).await?;
     if !allows(&server.cfg, "zen_complete") {
         return Err(err(StatusCode::FORBIDDEN, format!("`{server_name}` leaves `zen_complete` out (include / exclude in mcp.json)")));
@@ -696,12 +714,15 @@ async fn load(server: &Server, conn: &Arc<Conn>, uri: &str, file: Option<&str>, 
 
 #[derive(Deserialize)]
 pub(crate) struct SkillBody {
+    /// The session the chat is in: what it turned off (selection.rs) is refused.
+    session: Option<String>,
     uri: String,
     file: Option<String>,
 }
 
 /// `POST …/servers/{name}/skills/load` `{ uri, file? }` → `{ id, text }`: the owner picked this skill.
-pub(crate) async fn api_skill_load(UrlPath(server_name): UrlPath<String>, Json(b): Json<SkillBody>) -> ApiResult<Json<Value>> {
+pub(crate) async fn api_skill_load(State(app): State<AppState>, UrlPath(server_name): UrlPath<String>, Json(b): Json<SkillBody>) -> ApiResult<Json<Value>> {
+    super::selection::check(&app, b.session.as_deref(), &server_name).await?;
     if b.uri.is_empty() || b.uri.len() > 2048 {
         return Err(bad("not a skill URI"));
     }
@@ -744,8 +765,8 @@ pub(crate) async fn api_skill_approval(UrlPath(server_name): UrlPath<String>, Js
 
 /// The connectors an agent may use that serve skills, with their entries. Only global connectors:
 /// a plugin's skills are the plugin's, an agent's own servers are its own.
-async fn agent_skills(who: &crate::agents::Agent) -> Vec<(Arc<Server>, Vec<Skill>)> {
-    let servers: Vec<Arc<Server>> = super::visible(who).await.0.into_iter().map(|(_, s)| s).filter(|s| s.agent.is_none() && s.cfg.plugin.is_none() && allows(&s.cfg, "zen_skills_list")).collect();
+async fn agent_skills(who: &crate::agents::Agent, sel: &Selection) -> Vec<(Arc<Server>, Vec<Skill>)> {
+    let servers: Vec<Arc<Server>> = super::visible(who).await.0.into_iter().map(|(_, s)| s).filter(|s| s.agent.is_none() && s.cfg.plugin.is_none() && allows(&s.cfg, "zen_skills_list") && !sel.server_off(&s.cfg.name)).collect();
     let listed = futures_util::future::join_all(servers.into_iter().map(|s| async move {
         let server = s.clone();
         let task = tokio::spawn(async move {
@@ -771,8 +792,8 @@ fn words(text: &str) -> Vec<String> {
 
 /// The MCP skills matching `query`, as a section to add to `find_skills`' answer (None when no
 /// connector serves any). Each line says whether the owner approved it.
-pub async fn find_section(who: &crate::agents::Agent, query: &str) -> Option<String> {
-    let all = agent_skills(who).await;
+pub async fn find_section(who: &crate::agents::Agent, sel: &Selection, query: &str) -> Option<String> {
+    let all = agent_skills(who, sel).await;
     let q = words(query);
     let mut scored: Vec<(f64, String)> = Vec::new();
     for (server, skills) in &all {
@@ -800,7 +821,7 @@ pub async fn find_section(who: &crate::agents::Agent, query: &str) -> Option<Str
 }
 
 /// `load_skill` for a name of the form `mcp:<server>:<uri>`.
-pub async fn load_named(who: &crate::agents::Agent, name: &str, file: Option<&str>) -> (String, bool) {
+pub async fn load_named(who: &crate::agents::Agent, sel: &Selection, name: &str, file: Option<&str>) -> (String, bool) {
     let Some(rest) = name.strip_prefix("mcp:") else { return ("not an MCP skill name".into(), true) };
     let mut servers = super::visible(who).await.0;
     servers.retain(|(_, s)| s.agent.is_none() && s.cfg.plugin.is_none());
@@ -808,6 +829,9 @@ pub async fn load_named(who: &crate::agents::Agent, name: &str, file: Option<&st
     let Some((server, uri)) = servers.iter().find_map(|(n, s)| rest.strip_prefix(&format!("{n}:")).map(|u| (s.clone(), u.to_string()))) else {
         return (format!("no connector serves {name} (find_skills lists the MCP skills you may load)"), true);
     };
+    if sel.server_off(&server.cfg.name) {
+        return (sel.refusal(&server.cfg.name, None), true);
+    }
     if !allows(&server.cfg, "zen_skills_list") {
         return (format!("`{}` leaves skills out", server.cfg.name), true);
     }
@@ -919,8 +943,7 @@ mod tests {
     /// Approvals live next to `mcp.json`: point it at a scratch folder.
     /// Held for the whole test: `ZEN_MCP_CONFIG` is process-wide and tests run in parallel.
     fn scratch_home() -> (std::sync::MutexGuard<'static, ()>, crate::test_util::TestDir) {
-        static HOME: StdMutex<()> = StdMutex::new(());
-        let guard = HOME.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = super::super::TEST_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
         let dir = crate::test_util::TestDir::new("mcp-catalog-home");
         std::env::set_var("ZEN_MCP_CONFIG", dir.join("mcp.json"));
         (guard, dir)
