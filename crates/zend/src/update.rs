@@ -1,5 +1,5 @@
 //! Self-update: notice when origin/main has moved past the running version, and run
-//! scripts/self-update.sh (pull + upgrade.sh) on request. The restart itself is done by
+//! origin/main's scripts/self-update.sh (fetch into the install checkout + upgrade.sh) on request. The restart itself is done by
 //! upgrade.sh once no session is working, so the kernel only has to start the job.
 
 use std::path::PathBuf;
@@ -110,8 +110,15 @@ impl Updater {
         if slot.as_ref().is_some_and(|j| j.status == "running") {
             return Err("an upgrade is already running".into());
         }
-        let mut child = Command::new("bash")
-            .arg(self.repo.join("scripts/self-update.sh"))
+        // origin/main's copy of the script: the working copy may be any branch, with an older one.
+        let script = git(&self.repo, &["show", "origin/main:scripts/self-update.sh"]).await;
+        let mut cmd = Command::new("bash");
+        match &script {
+            Some(text) => cmd.arg("-c").arg(text).arg("self-update.sh"),
+            None => cmd.arg(self.repo.join("scripts/self-update.sh")),
+        };
+        let mut child = cmd
+            .env("ZEN_REPO", &self.repo)
             .current_dir(&self.repo)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

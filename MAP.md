@@ -370,7 +370,7 @@ In `~/.zenbot/env`. Read once in `config.rs` (default in brackets):
 | `scripts/upgrade.sh [--check]` | build this checkout and install it once no session is working |
 | `scripts/apply-upgrade.sh` | the install step: back up the database, swap, health-check, roll back; then the web app |
 | `scripts/web-install.sh` | build `web/`, and run a build as the user unit `zen-web` on :4400, with rollback |
-| `scripts/self-update.sh` | `zen upgrade`: pull `main`, then `upgrade.sh` |
+| `scripts/self-update.sh` | `zen upgrade`: `origin/main` into the install checkout (`~/.local/src/zenbot`, never the dev checkout), then its `upgrade.sh` |
 | `scripts/dev.sh` | a dev kernel on :18100 with its own home and database |
 | `scripts/db.sh`, `scripts/storage.py` | SQLite helpers and online backups |
 | `scripts/update-engines.sh [--check]` | keep the Claude Code and Codex CLIs current, with rollback |
