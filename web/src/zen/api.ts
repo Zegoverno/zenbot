@@ -183,7 +183,8 @@ export interface Command {
 
 // ---- plugins (ADR 0001, Host API; the kernel's plugins.rs) ----
 
-export interface PluginView { id: string; title: string; ui: string }
+/** A tab; `icon` names one of zenbot's icons (icons.ts), an unknown one shows the plugin icon. */
+export interface PluginView { id: string; title: string; ui: string; icon?: string }
 export interface PluginOpener { id: string; title: string; ui: string; patterns: string[]; mode: 'read' | 'edit' }
 /** A card on Home: its `ui://` resource, `size` columns wide (1 to 3) by default. */
 export interface PluginWidget { id: string; title: string; ui: string; description?: string; size?: 1 | 2 | 3 }

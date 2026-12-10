@@ -30,7 +30,7 @@ as an inline or full-screen widget. Only `contributes` is zenbot's own.
   "version": "0.1.0",
   "server": { "command": "node", "args": ["server/index.js"] },
   "contributes": {
-    "views":    [{ "id": "library", "title": "Reading", "ui": "ui://reader/library" }],
+    "views":    [{ "id": "library", "title": "Reading", "ui": "ui://reader/library", "icon": "read" }],
     "openers":  [{ "id": "read", "ui": "ui://reader/app", "patterns": ["*.md", "*.pdf", "*.epub"], "mode": "read" }],
     "commands": [{ "name": "read", "tool": "reader_open", "args": "<url|path>" }]
   },
@@ -46,7 +46,7 @@ zenbot's shell owns the layout. Plugins fill these fixed slots and never draw th
 
 | Slot | Shown as | Built-in default |
 |---|---|---|
-| `views` | a tab on the board and in the side panel | Files, Tasks, Agents (plain) |
+| `views` | a tab on the board and in the side panel, with `icon` naming one of the web app's icons (`web/src/zen/icons.ts`) | Files, Tasks, Agents (plain) |
 | `openers` | "open with" for a file type, inside the Files pane | a plain Markdown reader and editor |
 | `widgets` | a card on Home (amended 2026-11-24; a tool result inline in chat needs no slot: plain MCP Apps) | the built-in cards |
 | `commands` | slash commands in the shared command table (CLI, web chat, Matrix) | core commands |

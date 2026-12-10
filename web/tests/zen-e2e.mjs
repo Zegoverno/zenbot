@@ -156,7 +156,7 @@ const resourceGets = [];
 const fxPlugin = {
   name: 'zenfx', version: '0.1.0', title: 'Fixture', description: 'A test plugin.', permissions: ['files:read'], enabled: true,
   contributes: {
-    views: [{ id: 'board', title: 'Fx board', ui: 'ui://zenfx/app' }],
+    views: [{ id: 'board', title: 'Fx board', ui: 'ui://zenfx/app', icon: 'kettlebell' }],
     openers: [{ id: 'read', title: 'Fx read', ui: 'ui://zenfx/app', patterns: ['*.fx', 'fxnote-*.md'], mode: 'read' }],
     games: [{ id: 'dice', title: 'Dice', description: 'Roll a die.', ui: 'ui://zenfx/app' }],
     widgets: [{ id: 'today', title: 'Fx today', description: 'What the fixture does today.', ui: 'ui://zenfx/app', size: 2 }],
@@ -1313,6 +1313,7 @@ try {
   // A plugin UI's commands: in Ctrl+K and the ring (invalid ones dropped, markup shown as text), run by
   // zen/command; its forwarded keys reach zenbot; its default key clashing with a core key shows "clash".
   await page.goto(`${base}/?s=s1&view=plugin:zenfx/board`);
+  assert.match(await page.getByRole('tab', { name: 'Fx board' }).locator('svg').innerHTML(), /M7\.6 11\.6/, 'a plugin view\'s tab shows the icon it names');
   const fx = page.frameLocator('iframe[data-plugin="zenfx"]');
   await fx.locator('#ctx').waitFor();
   await untilAsync(async () => (await page.locator('.qbtn').getAttribute('data-ring-icon')) === 'plugin', 'the plugin panel is focused');
