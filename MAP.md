@@ -110,7 +110,13 @@ One list per session, in a fixed order (`agent.rs::specs`):
   `zen_tasks_cancel` / `zen_tasks_list`; live event `mcp_task`), URL elicitation and -32042 (shown to the owner in
   `zen mcp-pending`, never opened; `mcp_elicitation_complete`) and subscriptions (`subscriptions/listen` on 2026
   servers, `resources/subscribe` on older ones: `zen_resources_subscribe` / `_unsubscribe` / `_updates`; `GET /mcp`
-  shows `tasks` and `subscriptions`). Roots and legacy HTTP+SSE are not supported yet.
+  shows `tasks` and `subscriptions`). Roots, sampling, logging and legacy HTTP+SSE are deprecated in 2026-07-28 and
+  not built on (ADR 0004; what is and isn't supported, feature by feature, is [docs/mcp-features.md](docs/mcp-features.md)).
+  `mcp/ext_auth.rs` is `"grant": "client_credentials" | "enterprise_managed"` under a server's `oauth` (the two
+  authorization extensions, no browser, token in memory); `mcp/discovery.rs` reads a domain's AI Catalog or a server's
+  Server Card (`POST /mcp/discover`, advisory, https only, public addresses only for cross-origin cards);
+  `mcp/events.rs` is the Events extension by polling: `zen_events_list` / `zen_events_poll` for a server that
+  advertises it, cursors kept in `mcp-events/`, nothing polls by itself.
 - Work: `ask` (questions to the owner), `verify` (`agent.rs`: the kernel runs the checks, a fresh
   verifier session judges the rest), `delegate` (`delegate.rs`: subagents in parallel, each optionally in a `role`
   (`roles.rs`, below; with neither a role nor a model, System One may pick one, `role_pick`); on the task's model, else the role's, else the other agent's, else the roles
@@ -268,6 +274,7 @@ busy turns, commit) needs no token; the rest are under `/api` (`main.rs`):
 | `POST /tasks/{id}/agent` | hand open task `id` to an agent (`rev` required, `agent?` default zenbot): a new session of that agent briefed with it, linked in `task_agents`; an existing agent comes back |
 | `GET/POST /jobs`, `GET /jobs/runs`, `PATCH/DELETE /jobs/{name}`, `POST /jobs/{name}/run` | jobs |
 | `GET /mcp`, `POST /mcp/login`, `POST /mcp/login/{flow}`, `GET /mcp/pending`, `POST /mcp/pending/{id}` | MCP servers, sign-in, forms |
+| `POST /mcp/discover` `{ url }` | the Server Cards a domain or a server URL publishes (validated, advisory) |
 | `GET /events` | the live change stream (`live.rs`, Server-Sent Events): `{"topic", "id"?}` when something clients show changes (`board`, `agents`, `models`, `prefs`, `jobs`, `tasks`, `plugins`, `memory`, `skills`, `mcp`, `version`), coalesced per topic; from API writes (middleware), session events, agent tool calls and a 2 s scan of `~/.zenbot` file mtimes and table fingerprints; `hello` first, `resync` when a client fell behind |
 | `GET /s1`, `/s1/check`, `/s1/models`, `POST /s1/replay`, `POST /s1/compare` | System One |
 
@@ -302,7 +309,7 @@ choice with `then` fills the composer instead of running) and Matrix and `zen` a
 | `agents/<name>/roles.toml` | its roles for subagents (the agent's; `roles.rs`) |
 | `global/MEMORY.md`, `global/memory/`, `global/entities/`, `global/wiki/`, `global/skills/` | memory, records, wiki pages, skills |
 | `global/Projects/<project>/tasks.md` | the owner's tasks (Obsidian Tasks format); the web app and Obsidian write them |
-| `mcp.json`, `mcp-auth/` | MCP servers and their sign-ins |
+| `mcp.json`, `mcp-auth/`, `mcp-events/` | MCP servers and their sign-ins; the cursors of their event subscriptions (mode 600) |
 | `s1/` | the owner's decision files and `models.toml` |
 | `outputs/` | full tool outputs too long to show |
 | `bin/`, `version`, `web.version`, `upgrades/`, `upgrade.log`, `backups/` | the installed binaries, web app and upgrades |

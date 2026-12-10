@@ -50,9 +50,12 @@
 //! legacy `elicitation/create` request (answered only when exactly one owner-backed call is running
 //! on the connection; ambiguous ones are refused) and as 2026-07-28 MRTR `input_required` rounds
 //! (rmcp runs them in the calling task, so the form belongs to that call). Sampling is answered for
-//! a plugin server with `ai` (plugins.rs `sample`) and refused for anyone else. OAuth refresh uses
-//! owner-provisioned credentials (auth.rs), not an automatic browser login. Roots, subscriptions,
-//! legacy HTTP+SSE, URL-mode elicitation, Tasks and progress remain unsupported (ADR 0004, steps 2-6).
+//! a plugin server with `ai` (plugins.rs `sample`) and refused for anyone else. A bearer token comes
+//! from auth.rs: the owner's browser login (login.rs), provisioned refresh credentials, or a grant
+//! that needs no person (ext_auth.rs: client credentials, enterprise-managed authorization).
+//! `events.rs` adds the Events extension (polling) and `discovery.rs` reads Server Cards before any
+//! connection. Roots, logging, legacy HTTP+SSE and sampling beyond plugins are deprecated in
+//! 2026-07-28 and not built on; docs/mcp-features.md says what is and isn't supported.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

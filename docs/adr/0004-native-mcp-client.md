@@ -1,6 +1,8 @@
 # 0004 — zenbot as a native, complete MCP client
 
-Status: accepted (2026-12-09). Owner: official rmcp + ext-apps app-bridge; every MCP feature, deprecated ones included; plugins only wrap zenbot extras.
+Status: accepted (2026-12-09), amended 2026-12-10. Owner: official rmcp + ext-apps app-bridge; every current MCP feature and official extension; features the specification deprecates are not required; plugins only wrap zenbot extras.
+
+Amendment (2026-12-10): the first version asked for "every MCP feature, deprecated ones included". The 2026-07-28 revision deprecates Roots, Sampling, Logging, Dynamic Client Registration, the HTTP+SSE transport and `includeContext` ("new implementations SHOULD NOT adopt them"), so they are no longer a goal, and step 6 below is dropped. The audit and the feature-by-feature status are in [docs/mcp-features.md](../mcp-features.md), which is the matrix to keep current; the table below says what we meant to build, and the matrix says where it stands.
 
 ## Why
 
@@ -32,7 +34,7 @@ not how anyone else will use it.
 | --- | --- | --- |
 | Protocol | 2025-06-18, own client | 2026-07-28 via rmcp, older servers negotiated |
 | Transports | stdio, streamable HTTP | same via rmcp, plus legacy HTTP+SSE |
-| Auth | owner-provisioned refresh tokens | browser OAuth 2.1 + PKCE from the web app: PRM discovery, CIMD (DCR as fallback), `iss` check, tokens keyed by issuer, refresh |
+| Auth | owner-provisioned refresh tokens | browser OAuth 2.1 + PKCE from the web app: PRM discovery, CIMD (DCR only as the deprecated fallback), `iss` check, tokens keyed by issuer, refresh, scope step-up; and without a person: the Client Credentials and Enterprise-Managed Authorization extensions (`mcp/ext_auth.rs`) |
 | Tools | find/load/call; include/exclude in config | same, plus per-tool on/off in the web app, annotations shown, `listChanged` |
 | Resources | not exposed | list/read/templates, `@`-attach in chat, subscriptions |
 | Prompts | not exposed | listed as slash commands per server |
@@ -42,10 +44,12 @@ not how anyone else will use it.
 | Tasks | no | long tool calls become tasks: polled, shown, resumable |
 | Skills over MCP | no | a server's skills appear in the skill list and load like local ones |
 | MCP Apps | plugins only | any server, inline, through app-bridge; same sandbox and CSP rules |
-| Sampling | plugins only | every server, each request shown and approved by the owner (deprecated in 2026-07-28, kept for servers that use it) |
-| Roots | no | the session's working folders, sent on request (deprecated, kept) |
-| Logging | no | server log messages kept with the call, level per server (deprecated, kept) |
-| Legacy HTTP+SSE | no | supported for old servers (deprecated, kept) |
+| Sampling | plugins only | not required (deprecated in 2026-07-28); the plugin path stays as it is |
+| Roots | no | not required (deprecated in 2026-07-28) |
+| Logging | no | not required (deprecated in 2026-07-28; servers log to stderr or OpenTelemetry) |
+| Legacy HTTP+SSE | no | not required (deprecated since 2025-03-26) |
+| Server Cards (beta extension) | no | a domain's AI Catalog or a server's card read to fill in "add a connector"; advisory only (`mcp/discovery.rs`) |
+| Events (beta extension) | no | poll delivery through `zen_events_*` with remembered cursors; push and webhook not planned (`mcp/events.rs`) |
 
 ## Web app
 
@@ -68,7 +72,7 @@ server starts with write tools needing approval until the owner switches them on
 3. App rendering through app-bridge for any server; plugins move onto the same path.
 4. Resources, prompts, completion, skills over MCP.
 5. Tasks, progress, cancellation, URL elicitation, subscriptions.
-6. Deprecated features for older servers: sampling for every server, roots, logging, legacy HTTP+SSE.
+6. ~~Deprecated features for older servers: sampling for every server, roots, logging, legacy HTTP+SSE.~~ Dropped (2026-12-10): deprecated, not required. Replaced by: the official extensions the audit found missing (client credentials, enterprise-managed authorization, Server Cards, Events), done in `mcp/ext_auth.rs`, `mcp/discovery.rs` and `mcp/events.rs`.
 7. Zenfitness: run its HTTP server (locally first, then staging) and connect it as a normal remote
    server; uninstall the plugin; the board must render inline as it does now.
 

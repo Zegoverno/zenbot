@@ -1,9 +1,11 @@
-//! OAuth bearer tokens for remote MCP servers, from one of two sources:
+//! OAuth bearer tokens for remote MCP servers, from one of three sources:
 //! - **login** (`zen mcp login <server>`, login.rs): the owner signed in through a browser; the
 //!   credentials (issuer, token endpoint, client, tokens) are bound to the server's URL as the
 //!   protected resource, and a changed URL needs a new login;
 //! - **provisioned**: `oauth` in mcp.json names `token_url`, `client_id` and a `refresh_token` the
 //!   owner obtained elsewhere; the stored state is bound to those three.
+//! - **grant** (`oauth.grant`, ext_auth.rs): client credentials or enterprise-managed authorization,
+//!   fetched without a person and kept in memory only.
 //!
 //! Either is refreshed here when it expires, rotated refresh tokens are persisted before the access
 //! token is used, and nothing follows redirects or reports an endpoint's body (it can reflect the
