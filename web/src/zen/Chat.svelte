@@ -23,6 +23,7 @@
   import McpAppCard from './McpAppCard.svelte';
   import McpGauge from './McpGauge.svelte';
   import McpPending from './McpPending.svelte';
+  import McpPicker from './McpPicker.svelte';
   import { chat, contexts, contextSaving, dropContext, plugins, resultText, showPanel, takeContext, toolArgs, uiOf } from './plugins.svelte.ts';
   import { app, board as toBoard, openSession, sessionStarted, openFile, openDir, pickTab, openTab, settings, notice, typing, tilde, closeChat, goBack, openSub, showFile } from './app.svelte.ts';
   import { commands as registerCommands, cursorRow, focused, moveCursor, pressCursor } from './keys.svelte.ts';
@@ -1165,6 +1166,11 @@
     ta?.setSelectionRange(v.length, v.length);
   }
 
+  /** Text from a connector's prompt or resource: after what is typed, to edit and send. */
+  function insertText(text: string) {
+    void setInput(input.trim() ? `${input.replace(/\s+$/, '')}\n\n${text}` : text);
+  }
+
   function key(e: KeyboardEvent) {
     const inTa = e.target === ta;
     if (e.defaultPrevented || e.isComposing) return;
@@ -1728,6 +1734,7 @@
         {#if !ro}
           <input bind:this={filePick} type="file" multiple hidden onchange={(e) => { attach((e.currentTarget as HTMLInputElement).files); (e.currentTarget as HTMLInputElement).value = ''; }} />
           <button class="icon" title="Attach a file (or paste, or drop it here)" aria-label="attach files" onclick={() => filePick?.click()}>{@render ico('clip')}</button>
+          <McpPicker onInsert={insertText} disabled={creating} />
         {/if}
         <div class="menu-wrap">
           <button class="mode" class:open={pop === 'model'} aria-haspopup="menu" aria-expanded={pop === 'model'} title="Model" disabled={ro}
