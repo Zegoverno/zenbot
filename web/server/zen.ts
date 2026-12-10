@@ -58,6 +58,9 @@ const ROUTES: [string, RegExp][] = [
   ['POST', /^(sessions|upgrade|memory\/sleep|search|mcp\/login|agents)$/],
   ['GET', new RegExp(`^sessions/${ID}$`)],
   ['PATCH', new RegExp(`^sessions/${ID}$`)],
+  // A session's own MCP selection (mcp/selection.rs): the tools button in the composer.
+  ['GET', new RegExp(`^sessions/${ID}/mcp$`)],
+  ['PUT', new RegExp(`^sessions/${ID}/mcp$`)],
   ['POST', new RegExp(`^tasks/${ID}/agent$`)],
   ['POST', new RegExp(`^mcp/login/${ID}$`)],
   ['PATCH', new RegExp(`^jobs/${NAME}$`)],

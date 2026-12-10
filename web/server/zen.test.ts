@@ -19,6 +19,11 @@ describe('kernel proxy', () => {
     for (const [m, route] of [['POST','mcp/catalog'],['GET','mcp/servers/weather/prompts/get'],['POST','mcp/servers/weather/skills/load'],['POST','mcp/servers/a/b/complete'],['POST','mcp/servers/../prompts/get'],['PUT','mcp/pending/abc'],['GET','mcp/pending/abc'],['POST','mcp/pending'],['POST','mcp/pending/a/b'],['DELETE','mcp/servers/weather/skills/approval']]) expect(allowed(m, route), `${m} ${route}`).toBe(false);
   });
 
+  it('reaches a session\'s MCP selection and nothing around it', () => {
+    for (const [m, route] of [['GET','sessions/abc-123/mcp'],['PUT','sessions/abc-123/mcp']]) expect(allowed(m, route), `${m} ${route}`).toBe(true);
+    for (const [m, route] of [['POST','sessions/abc-123/mcp'],['PATCH','sessions/abc-123/mcp'],['DELETE','sessions/abc-123/mcp'],['GET','sessions/abc-123/mcp/x'],['GET','sessions/../mcp'],['PUT','sessions/a/b/mcp'],['GET','sessions//mcp']]) expect(allowed(m, route), `${m} ${route}`).toBe(false);
+  });
+
   it('reaches the connectors\' routes and nothing around them', () => {
     for (const [m, route] of [['GET','mcp/servers'],['POST','mcp/servers'],['POST','mcp/discover'],['GET','mcp/servers/weather'],['DELETE','mcp/servers/weather'],['PUT','mcp/servers/weather/tools/get%20forecast'],['GET','mcp/servers/weather/resource'],['POST','mcp/servers/weather/call']]) expect(allowed(m, route), `${m} ${route}`).toBe(true);
     for (const [m, route] of [['GET','mcp/discover'],['PUT','mcp/servers'],['PATCH','mcp/servers/weather'],['GET','mcp/servers/../token'],['GET','mcp/servers/a/b/resource'],['PUT','mcp/servers/weather/tools/a/b'],['PUT','mcp/servers/weather/tools/..'],['DELETE','mcp/servers'],['POST','mcp/servers/weather/resource']]) expect(allowed(m, route), `${m} ${route}`).toBe(false);
@@ -142,6 +147,15 @@ describe('commands', () => {
     await expect(run('jobs', ['rm', '; rm -rf ~'])).rejects.toThrow(/not a command/);
     await expect(run('memory', ['sleep', 'now'])).rejects.toThrow(/not a command/);
     await expect(run('status', ['--url', 'http://evil'])).rejects.toThrow(/not a command/);
+  });
+
+  it('runs /tools only on a session, with plain targets', async () => {
+    for (const args of [['off'], ['off', '--url'], ['off', 'a b'], ['on', '../x'], ['off', 'a/b/c d'], ['toggle', 'x'], ['reset', 'x'], ['off', 'x/']]) {
+      await expect(run('tools', args, 'abc-123'), args.join(' ')).rejects.toThrow(/not a command/);
+    }
+    await expect(run('tools', [], undefined)).rejects.toThrow(/not a command/);
+    await expect(run('tools', [], '; rm -rf ~')).rejects.toThrow(/not a command/);
+    await expect(run('model', ['x'], 'abc-123')).rejects.toThrow(/not a command/);
   });
 
   // The table comes from `zen --commands` (crates/zen/src/main.rs tests what it prints).

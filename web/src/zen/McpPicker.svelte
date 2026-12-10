@@ -8,7 +8,7 @@
   import { mcpApi, type CatalogPrompt, type CatalogResource, type CatalogServer, type CatalogTemplate } from './api.ts';
   import { clean } from './chat/model.ts';
 
-  let { onInsert, disabled = false }: { onInsert: (text: string) => void; disabled?: boolean } = $props();
+  let { onInsert, disabled = false, session = null }: { onInsert: (text: string) => void; disabled?: boolean; session?: string | null } = $props();
 
   type Target =
     | { server: string; completions: boolean; kind: 'prompt'; item: CatalogPrompt; names: { name: string; description?: string | null; required: boolean }[] }
@@ -31,7 +31,7 @@
     target = null; error = '';
     if (!open) return;
     loading = true;
-    try { servers = (await mcpApi.catalog()).servers; }
+    try { servers = (await mcpApi.catalog(session)).servers; }
     catch (e) { error = (e as Error).message; }
     finally { loading = false; }
   }
@@ -48,12 +48,12 @@
     finally { busy = false; }
   }
   function pickPrompt(s: CatalogServer, p: CatalogPrompt) {
-    if (!p.arguments.length) return void guard(async () => (await mcpApi.prompt(s.name, p.name, {})).text);
+    if (!p.arguments.length) return void guard(async () => (await mcpApi.prompt(s.name, p.name, {}, session)).text);
     args = {}; hints = {};
     target = { server: s.name, completions: s.completions, kind: 'prompt', item: p, names: p.arguments };
   }
   function pickResource(s: CatalogServer, r: CatalogResource) {
-    void guard(async () => (await mcpApi.readResource(s.name, { uri: r.uri })).text);
+    void guard(async () => (await mcpApi.readResource(s.name, { uri: r.uri }, session)).text);
   }
   function pickTemplate(s: CatalogServer, t: CatalogTemplate) {
     args = {}; hints = {};
@@ -66,8 +66,8 @@
     const given = Object.fromEntries(Object.entries(args).filter(([, v]) => v !== ''));
     if (t.names.some((a) => a.required && !given[a.name])) { error = 'Fill the starred fields.'; return; }
     void guard(async () => t.kind === 'prompt'
-      ? (await mcpApi.prompt(t.server, t.item.name, given)).text
-      : (await mcpApi.readResource(t.server, { template: t.item.uriTemplate, arguments: given })).text);
+      ? (await mcpApi.prompt(t.server, t.item.name, given, session)).text
+      : (await mcpApi.readResource(t.server, { template: t.item.uriTemplate, arguments: given }, session)).text);
   }
   /** Suggestions for one argument, a moment after the owner stops typing. */
   function suggest(name: string) {
@@ -78,7 +78,7 @@
       const context = Object.fromEntries(Object.entries(args).filter(([k, v]) => k !== name && v !== ''));
       const ref = t.kind === 'prompt' ? ({ type: 'ref/prompt', name: t.item.name } as const) : ({ type: 'ref/resource', uri: t.item.uriTemplate } as const);
       try {
-        const r = await mcpApi.complete(t.server, ref, { name, value: args[name] ?? '' }, context);
+        const r = await mcpApi.complete(t.server, ref, { name, value: args[name] ?? '' }, context, session);
         if (target === t) hints[name] = r.values.map(clean);
       } catch { /* suggestions are a courtesy */ }
     }, 250);

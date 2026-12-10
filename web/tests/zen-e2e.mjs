@@ -218,6 +218,28 @@ const weatherCatalog = () => ({ name: 'weather', error: null, problems: [], comp
   skills: [{ uri: 'skill://forecast/SKILL.md', name: 'forecast', description: 'How to read a forecast', files: 2, bytes: 1500, dynamic: false, set: SKILL_SET, approval: skillApproved ? 'approved' : 'none', asks_allowed_tools: true, id: 'mcp:weather:skill://forecast/SKILL.md' }] });
 let skillApproved = false;
 const mcpLog = [];
+// A session's MCP selection (kernel mcp/selection.rs): two connectors, one tool off in Settings. The
+// stand-in applies the same rule the kernel does: a session turns off, never on what Settings left off.
+const toolsets = [
+  { name: 'weather', kind: 'connector', error: null, tools: [{ name: 'forecast', title: 'Forecast', global: true }, { name: 'alerts', title: null, global: true }, { name: 'radar', title: null, global: false }] },
+  { name: 'notes', kind: 'connector', error: null, tools: [{ name: 'search', title: null, global: true }, { name: 'append', title: null, global: true }] },
+];
+const selections = new Map(); // session -> { servers: Set, tools: Map(server -> Set) }
+const selectionPuts = []; // { session, body }
+const selectionOf = (id) => { if (!selections.has(id)) selections.set(id, { servers: new Set(), tools: new Map() }); return selections.get(id); };
+const selectionView = (id) => {
+  const sel = selectionOf(id);
+  let on = 0, total = 0;
+  const servers = toolsets.map((t) => {
+    const serverOn = !sel.servers.has(t.name);
+    const tools = t.tools.map((x) => ({ ...x, on: x.global && !sel.tools.get(t.name)?.has(x.name) }));
+    total += tools.filter((x) => x.global).length;
+    const count = tools.filter((x) => x.on).length;
+    if (serverOn) on += count;
+    return { name: t.name, kind: t.kind, on: serverOn, error: t.error, tools, tools_on: serverOn ? count : 0 };
+  });
+  return { session: id, servers, off: { servers: [...sel.servers], tools: Object.fromEntries([...sel.tools].filter(([, v]) => v.size).map(([k, v]) => [k, [...v]])) }, tools_on: on, tools_total: total };
+};
 let mcpPending = [];
 /** Sends a live event on the latest session socket (the test plays the kernel's side). */
 let liveSend = () => {};
@@ -389,6 +411,27 @@ const kernel = createServer(async (req, res) => {
   }
   if (r === 'GET /api/mcp/servers') return json(res, { servers: [{ name: 'weather', kind: 'url', url: 'https://mcp.weather.example/mcp', managed: true, login: 'signed in', protocol: '2026-07-28', tools: 1, tools_on: 1, error: null }], switches_damaged: false });
   if (r === 'GET /api/mcp/servers/weather') return json(res, { name: 'weather', tools: [{ name: 'forecast', description: 'A forecast', read_only: true, destructive: false, on: true, set: true, app: null, app_only: false }], protocol: '2026-07-28', prompts: true, resources: true, login: 'signed in', error: null });
+  const sm = /^(GET|PUT) \/api\/sessions\/([^/]+)\/mcp$/.exec(r);
+  if (sm) {
+    const sel = selectionOf(sm[2]);
+    if (sm[1] === 'PUT') {
+      selectionPuts.push({ session: sm[2], body });
+      if (body.reset) { sel.servers.clear(); sel.tools.clear(); }
+      else {
+        const t = toolsets.find((x) => x.name === body.server);
+        if (!t) return json(res, { error: 'no such server' }, 404);
+        if (body.tool) {
+          const tool = t.tools.find((x) => x.name === body.tool);
+          if (!tool) return json(res, { error: 'no such tool' }, 404);
+          if (!tool.global && body.on) return json(res, { error: `${t.name}/${tool.name} is off in Settings → Connectors; a session can only turn off what is on there` }, 409);
+          const set = sel.tools.get(t.name) ?? new Set();
+          if (body.on) set.delete(body.tool); else set.add(body.tool);
+          sel.tools.set(t.name, set);
+        } else if (body.on) sel.servers.delete(t.name); else sel.servers.add(t.name);
+      }
+    }
+    return json(res, selectionView(sm[2]));
+  }
   if (r === 'GET /api/mcp/catalog') return json(res, { servers: [weatherCatalog()] });
   if (r === 'GET /api/mcp/pending') return json(res, { requests: mcpPending });
   const mp = /^POST \/api\/mcp\/pending\/([^/]+)$/.exec(r);
@@ -2337,24 +2380,74 @@ try {
   await fileArg.fill('src/m');
   await until(() => mcpLog.some((l) => l.route === 'complete'), 'completion is asked as the owner types');
   const completeBody = mcpLog.find((l) => l.route === 'complete').body;
-  assert.deepEqual(completeBody, { ref: { type: 'ref/prompt', name: 'review' }, argument: { name: 'file', value: 'src/m' }, context: {} });
+  const chatSid = completeBody.session;
+  assert.ok(chatSid, 'a connector request names the session the chat is in (what it turned off is refused)');
+  assert.deepEqual(completeBody, { ref: { type: 'ref/prompt', name: 'review' }, argument: { name: 'file', value: 'src/m' }, context: {}, session: chatSid });
   await untilAsync(async () => (await pop.locator('datalist option').count()) === 2, 'the suggestions fill the list');
   await fileArg.fill('src/main.rs');
   await pop.getByRole('button', { name: 'Insert', exact: true }).click();
   await untilAsync(async () => (await mbox2.inputValue()) === 'Before:\n\nPlease review src/main.rs.', 'the expanded prompt lands after what was typed');
-  assert.deepEqual(mcpLog.find((l) => l.route === 'prompt').body, { name: 'review', arguments: { file: 'src/main.rs' } });
+  assert.deepEqual(mcpLog.find((l) => l.route === 'prompt').body, { name: 'review', arguments: { file: 'src/main.rs' }, session: chatSid });
   assert.equal(await pop.count(), 0, 'the picker closes');
   assert.equal(prompts.at(-1) !== 'Before:\n\nPlease review src/main.rs.', true, 'nothing is sent until the owner sends it');
   await page.locator('[data-mcp-picker]').click();
   await pop.locator('[data-pick-resource="weather://cities"]').click();
   await untilAsync(async () => (await mbox2.inputValue()).endsWith('<mcp-resource uri="weather://cities" external="true">\nRead it\n</mcp-resource>'), 'a resource is read into the message');
-  assert.deepEqual(mcpLog.find((l) => l.route === 'read').body, { uri: 'weather://cities' });
+  assert.deepEqual(mcpLog.find((l) => l.route === 'read').body, { uri: 'weather://cities', session: chatSid });
   await page.locator('[data-mcp-picker]').click();
   await pop.locator('[data-pick-template="weather://city/{name}"]').click();
   await pop.locator('[data-arg="name"]').fill('Porto');
   await pop.getByRole('button', { name: 'Insert', exact: true }).click();
   await untilAsync(async () => (await mbox2.inputValue()).includes('uri="weather://city/Porto"'), 'a template is read with its arguments');
-  assert.deepEqual(mcpLog.filter((l) => l.route === 'read').at(-1).body, { template: 'weather://city/{name}', arguments: { name: 'Porto' } });
+  assert.deepEqual(mcpLog.filter((l) => l.route === 'read').at(-1).body, { template: 'weather://city/{name}', arguments: { name: 'Porto' }, session: chatSid });
+
+  // The composer's tools button: this session turns servers and tools off, never on what Settings left off.
+  await mbox2.fill('');
+  const count = page.locator('[data-tools-count]');
+  await untilAsync(async () => (await count.innerText()) === '4 tools', 'the button counts the tools that are on (radar is off in Settings)');
+  const tpop = page.locator('[data-tools-pop]');
+  const putsFor = () => selectionPuts.filter((p) => p.session === chatSid).map((p) => p.body);
+  const openTools = async () => { if (!(await tpop.count())) await page.locator('[data-tools-btn]').click(); await tpop.waitFor(); };
+  await openTools();
+  await tpop.locator('[data-server="weather"]').waitFor();
+  await tpop.locator('[data-expand="weather"]').click();
+  await tpop.locator('[data-tool="radar"]').waitFor();
+  assert.equal(await tpop.locator('[data-switch-tool="radar"]').isDisabled(), true, 'a tool that is off in Settings can\'t be switched on here');
+  assert.ok((await tpop.locator('[data-tool="radar"]').innerText()).includes('off in Settings'), 'and says why');
+  if (mcpShots) await page.screenshot({ path: `${mcpShots}/tools-desktop.png` });
+  await tpop.locator('[data-switch-tool="forecast"]').click();
+  await untilAsync(async () => (await count.innerText()) === '3 tools', 'turning a tool off lowers the count');
+  assert.deepEqual(putsFor().at(-1), { server: 'weather', tool: 'forecast', on: false }, 'one tool: one request naming server and tool');
+  assert.equal(await tpop.locator('[data-switch-tool="forecast"]').getAttribute('aria-checked'), 'false');
+  await tpop.locator('[data-switch-server="notes"]').click();
+  await untilAsync(async () => (await count.innerText()) === '1 tool', 'turning a server off takes its tools');
+  assert.deepEqual(putsFor().at(-1), { server: 'notes', on: false }, 'one server: one request');
+  assert.ok((await tpop.locator('[data-server="notes"]').innerText()).includes('off'), 'the server says it is off');
+  // Phone width: the dropdown fits the screen.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openTools();
+  const tbox = await tpop.boundingBox();
+  assert.ok(tbox && tbox.x >= 0 && tbox.x + tbox.width <= 390 + 1 && tbox.y >= 0, `the dropdown fits a phone: ${JSON.stringify(tbox)}`);
+  assert.equal(await tpop.evaluate((e) => e.scrollWidth <= e.clientWidth), true, 'and nothing spills sideways');
+  if (mcpShots) await page.screenshot({ path: `${mcpShots}/tools-phone.png` });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await openTools();
+  await tpop.locator('[data-tools-reset]').click();
+  await untilAsync(async () => (await count.innerText()) === '4 tools', 'reset turns everything that is on in Settings back on');
+  assert.deepEqual(putsFor().at(-1), { reset: true });
+  // Esc closes it.
+  await page.keyboard.press('Escape');
+  await tpop.waitFor({ state: 'detached' });
+  // `/tools` with no argument opens it; with arguments it is the shared command (the same text everywhere).
+  await mbox2.fill('/tools');
+  await mbox2.press('Enter');
+  await tpop.waitFor();
+  await page.keyboard.press('Escape');
+  await mbox2.fill('/tools off weather/alerts');
+  await mbox2.press('Enter');
+  await untilAsync(async () => putsFor().at(-1)?.tool === 'alerts', 'the shared command switches the tool for this session');
+  assert.deepEqual(putsFor().at(-1), { server: 'weather', tool: 'alerts', on: false });
+  await untilAsync(async () => (await count.innerText()) === '3 tools', 'and the button follows it');
   // The version watch: nothing on a first visit; after a restart onto a new version, one notice; while
   // main is ahead, an Update notice once per running version (it starts the upgrade).
   const toast = page.locator('.toast');
