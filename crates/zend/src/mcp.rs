@@ -88,6 +88,7 @@ use crate::tools;
 mod auth;
 mod connectors;
 mod discovery;
+mod events;
 mod ext_auth;
 mod login;
 mod runtime;
@@ -276,6 +277,8 @@ struct Shared {
     /// Extensions declared besides Tasks, set before connecting: the authorization grant the
     /// server's `oauth` uses (ext_auth.rs).
     extensions: std::sync::OnceLock<Vec<&'static str>>,
+    /// The server's event types, as last listed (events.rs).
+    events: events::State,
 }
 
 /// zenbot as an MCP client: what it offers a server and how it answers what the server asks.
@@ -304,7 +307,7 @@ impl ClientHandler for Client {
     fn get_info(&self) -> ClientConfig {
         let mut capabilities = ClientCapabilities::default();
         capabilities.elicitation = Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()).with_url(UrlElicitationCapability::new()));
-        capabilities.extensions = Some(ExtensionCapabilities::from([(TASKS_EXTENSION_ID.to_string(), JsonObject::new())]));
+        capabilities.extensions = Some(ExtensionCapabilities::from([(TASKS_EXTENSION_ID.to_string(), JsonObject::new()), (events::EXTENSION_ID.to_string(), JsonObject::new())]));
         for id in self.shared.extensions.get().into_iter().flatten() {
             capabilities.extensions.get_or_insert_with(Default::default).insert((*id).to_string(), JsonObject::new());
         }
@@ -478,6 +481,8 @@ impl StreamableHttpClient for ZenHttp {
     }
 
     async fn post_message_with_response_limits(&self, uri: Arc<str>, message: ClientJsonRpcMessage, session_id: Option<Arc<str>>, _auth_header: Option<String>, custom_headers: HashMap<HeaderName, HeaderValue>, limits: StreamableHttpResponseLimits) -> Result<StreamableHttpPostResponse, HttpError> {
+        let mut custom_headers = custom_headers;
+        custom_headers.extend(events::routing_headers(&message, &self.shared));
         match self.with_token(|token| self.inner.post_message_with_response_limits(uri.clone(), message.clone(), session_id.clone(), token, custom_headers.clone(), limits)).await {
             Err(e @ StreamableHttpError::ResponseBodyTooLarge { .. }) => {
                 self.shared.oversize.store(true, Ordering::SeqCst);
@@ -727,6 +732,7 @@ impl Server {
         let mut tools = if conn.capabilities().get("tools").is_some() { self.list_tools(&conn).await? } else { Vec::new() };
         tools.extend(service_entries(&self.cfg, &conn.capabilities()));
         tools.extend(runtime::entries(&self.cfg, &conn.capabilities()));
+        tools.extend(events::entries(&self.cfg, &conn.capabilities()));
         Ok((conn, tools))
     }
 
@@ -812,6 +818,7 @@ impl Server {
             match method {
                 "tools/call" => runtime::call_tool(conn, params_of(method, params)?).await,
                 "tasks/get" | "tasks/cancel" | "zen/tasks/list" | "resources/subscribe" | "resources/unsubscribe" | "zen/resources/updates" => runtime::operate(conn, method, params).await,
+                "events/list" | "events/poll" => events::operate(conn, &self.cfg.name, method, params).await,
                 "resources/list" => json(service.list_resources(Some(params_of(method, params)?)).await?),
                 "resources/templates/list" => json(service.list_resource_templates(Some(params_of(method, params)?)).await?),
                 "resources/read" => json(service.read_resource(params_of(method, params)?).await?),
@@ -925,7 +932,7 @@ fn service_method(name: &str) -> Option<&'static str> {
         "zen_resources_read" => Some("resources/read"),
         "zen_prompts_list" => Some("prompts/list"),
         "zen_prompts_get" => Some("prompts/get"),
-        other => runtime::method(other),
+        other => runtime::method(other).or_else(|| events::method(other)),
     }
 }
 
