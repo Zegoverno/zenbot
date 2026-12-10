@@ -2103,6 +2103,11 @@ try {
   await page.locator('.me .icon[title="Settings"]').click();
   await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Plugins', exact: true }).click();
   await page.getByText(/Everything in the marketplace is installed and up to date|Each plugin says what it needs before anything is installed/).waitFor();
+  // A short window: the page scrolls, and the plugin list keeps its full height (it used to shrink and clip).
+  await page.setViewportSize({ width: 1300, height: 360 });
+  const fit = await page.locator('.sbody').evaluate((b) => ({ clipped: [...b.querySelectorAll('.rows')].some((r) => r.scrollHeight > r.clientHeight + 1), scrolls: b.scrollHeight > b.clientHeight }));
+  assert.deepEqual(fit, { clipped: false, scrolls: true }, 'Settings › Plugins scrolls instead of clipping its lists');
+  await page.setViewportSize({ width: 1300, height: 850 });
   assert.equal(await page.getByRole('button', { name: 'Update to 0.0.9', exact: true }).count(), 0, 'a stale catalog never offers a downgrade');
   const removeAll = installedPlugins.length;
   for (const p of [...installedPlugins]) {
