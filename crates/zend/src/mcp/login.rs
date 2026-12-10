@@ -7,8 +7,8 @@
 //! the 401's `resource_metadata` or the well-known path) names the authorization server; its
 //! metadata (RFC 8414 or OpenID discovery) must match its issuer and offer PKCE S256. The client is
 //! the one the owner put in mcp.json, the one an earlier login registered, or a new one registered
-//! dynamically (RFC 7591, a native app with a loopback redirect). Authorization code with PKCE and
-//! the resource indicator (RFC 8707); the returned `iss` is checked (RFC 9207). The resulting
+//! dynamically (RFC 7591, a native app with a loopback redirect). A server that signs in by
+//! `oauth.grant` has no login. Authorization code with PKCE and the resource indicator (RFC 8707); the returned `iss` is checked (RFC 9207). The resulting
 //! credentials are stored by auth.rs, bound to the server's URL.
 //!
 //! Only the owner can start or finish a login (the API's token); a flow lives 10 minutes in memory,
@@ -159,6 +159,13 @@ fn challenge(verifier: &str) -> String {
 /// Start a login: `{flow, authorize_url, auth_server}`. The owner opens the URL in a browser.
 pub(crate) async fn start(server: &str) -> Result<Value> {
     let cfg = super::server_config(server).await.with_context(|| format!("no MCP server named `{server}` in mcp.json"))?;
+    start_with(&cfg).await
+}
+
+async fn start_with(cfg: &super::ServerConfig) -> Result<Value> {
+    let server = cfg.name.as_str();
+    anyhow::ensure!(cfg.oauth.as_ref().is_none_or(|o| o.grant.is_none()),
+        "`{server}` gets its access from `oauth.grant` in mcp.json (no person signs in); there is nothing to log in to");
     let url = cfg.url.as_deref().context("only a remote (url) server signs in; a local one gets its credentials from env")?;
     let server_url = auth::checked_url(url, "the server's url")?;
     let (prm, challenge_scope) = protected_resource(&server_url).await?;
@@ -257,6 +264,19 @@ mod tests {
         Flow { server: "s".into(), resource: "https://mcp.example.com/mcp".into(), issuer: "https://auth.example.com".into(),
             token_url: "https://auth.example.com/token".into(), client_id: "c".into(), client_secret: None,
             verifier: "v".into(), state: "st".into(), scope: None, iss_required, started: Instant::now() }
+    }
+
+    fn config(name: &str, base: &str, oauth: Value) -> super::super::ServerConfig {
+        let (configs, problems) = super::super::parse_config(&json!({"mcpServers": {name: {"url": format!("{base}/mcp"), "oauth": oauth}}}).to_string());
+        assert!(problems.is_empty(), "{problems:?}");
+        configs[0].clone()
+    }
+
+    #[tokio::test]
+    async fn a_grant_server_has_no_login() {
+        let cfg = config("grant-login", "https://mcp.example.com", json!({"grant": "client_credentials", "client_id": "zen", "client_secret": "s"}));
+        let error = start_with(&cfg).await.unwrap_err().to_string();
+        assert!(error.contains("oauth.grant") && error.contains("nothing to log in to"), "{error}");
     }
 
     #[test]
