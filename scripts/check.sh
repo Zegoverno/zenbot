@@ -6,6 +6,8 @@
 #
 #   scripts/check.sh            every step
 #   scripts/check.sh memory     the web checks, then only the e2e scenarios matching "memory"
+#   scripts/check.sh --web      only the marketplace self-test and the web app (CI's web job)
+#   scripts/check.sh --rust [filter]   only the build, tests, clippy and e2e (CI's rust job)
 #
 # The first step is the marketplace checker's offline self-test (marketplace/, seconds).
 # crates/zen-matrix is its own Cargo workspace and isn't checked here (scripts/matrix.sh --build).
@@ -30,10 +32,19 @@ step() { # name command…
   SUMMARY+=("$(printf '%-8s ok   %4ss' "$name" "$secs")")
 }
 
+PART=all
+case "${1:-}" in --web|--rust) PART=${1#--}; shift ;; esac
+
 web() { (cd web && "$@"); }
+if [ "$PART" != rust ]; then
 step market node scripts/marketplace-check.mjs --self-test
 step web web sh -c 'npm ci --no-audit --no-fund --loglevel=error && npm run check --silent'
 step web-e2e web sh -c 'node tests/e2e.mjs && node tests/zen-e2e.mjs'
+fi
+if [ "$PART" = web ]; then
+  printf '%s\n' "" "${SUMMARY[@]}" "web checks passed in $(( $(date +%s) - STARTED ))s" >&2
+  exit 0
+fi
 step build cargo build --release --locked
 . "$REPO/scripts/test-sqlite.sh"
 step sqlite ensure_test_sqlite
