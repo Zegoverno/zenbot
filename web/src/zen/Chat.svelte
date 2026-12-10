@@ -22,6 +22,7 @@
   import { zen, files, commands, upload, short, readOnly, AGENT_NAME, pluginApi, type Command, type Message, type Outcome, type QueuedPrompt, type SessionDetail, type ZenEvent } from './api.ts';
   import McpAppCard from './McpAppCard.svelte';
   import McpGauge from './McpGauge.svelte';
+  import McpPending from './McpPending.svelte';
   import { chat, contexts, contextSaving, dropContext, plugins, resultText, showPanel, takeContext, toolArgs, uiOf } from './plugins.svelte.ts';
   import { app, board as toBoard, openSession, sessionStarted, openFile, openDir, pickTab, openTab, settings, notice, typing, tilde, closeChat, goBack, openSub, showFile } from './app.svelte.ts';
   import { commands as registerCommands, cursorRow, focused, moveCursor, pressCursor } from './keys.svelte.ts';
@@ -1648,6 +1649,7 @@
     {#if !connected && sid}
       <div class="conn">Connection lost · reconnecting… <button onclick={() => retry(0)}>Retry now</button></div>
     {/if}
+    <McpPending {sid} {busy} />
     {#each pluginDrafts as d (d)}
       <section class="pdraft" aria-label="plugin draft">
         <div class="pk">Draft from {d.plugin}</div>
