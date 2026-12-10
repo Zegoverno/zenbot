@@ -48,9 +48,9 @@
       "author": "Zegoverno",
       "repository": "https://github.com/Zegoverno/zensudoku",
       "license": "MIT",
-      "version": "0.9.0",
-      "archive": "https://github.com/Zegoverno/zensudoku/releases/download/v0.9.0/zensudoku-0.9.0.tgz",
-      "sha256": "685e76fb1b092030ae85b336c1dd4559bcd945887f1b4d49eb95e1ec120423be",
+      "version": "0.11.1",
+      "archive": "https://github.com/Zegoverno/zensudoku/releases/download/v0.11.1/zensudoku-0.11.1.tgz",
+      "sha256": "392da0bd4def6781deb0728d407d2a96ff865f4ce65cd12d9b35a69c03d6796e",
       "kernel": [],
       "contributes": [
         "games",

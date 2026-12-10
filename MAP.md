@@ -48,6 +48,14 @@ features, settings and security rules; `web/AGENTS.md` how to work on it. It is 
 each view registers its commands for its panel (`src/zen/keys.svelte.ts`: one registry, one key handler,
 one focused panel), and the ring, the Ctrl+K list and `?` all read it; plugin UIs add theirs through
 the `zen/commands` and `zen/key` notifications (PLUGINS.md, "Keys and commands").
+Browser → Local servers keeps the direct preview and its server controls and comment pins.
+Browser → Web shows a Chromium that runs on the VM as the user unit `zen-browser`
+(`web/server/browser-launch.ts`, DevTools on 127.0.0.1:19222, a private profile in
+`~/.zenbot/browser/profile`): `web/server/browser.ts` attaches over the DevTools protocol to its one
+page, streams the screencast to the panel over the WebSocket `/browser/ws` (`websocket.ts`; login
+header and `Origin` checked) and sends the owner's mouse, keys and address back, so the agent, which
+drives the same browser through Playwright's MCP on that port, sees what the owner sees. Favorites and
+To-read are `~/.zenbot/browser/lists.json`. Web Point hit-tests the streamed frame and adds a numbered chat pin.
 
 ## A turn
 
@@ -315,6 +323,7 @@ choice with `then` fills the composer instead of running) and Matrix and `zen` a
 | `bin/`, `version`, `web.version`, `upgrades/`, `upgrade.log`, `backups/` | the installed binaries, web app and upgrades |
 | `engine/` | the engines' own working folders |
 | `matrix/`, `matrix.env` | the Matrix bridge (private) |
+| `browser/profile/`, `browser/lists.json` | the VM browser's profile (cookies and logins: private) and the Browser tab's Favorites and To-read lists |
 
 ## Database
 
@@ -377,7 +386,7 @@ In `~/.zenbot/env`. Read once in `config.rs` (default in brackets):
 | `scripts/upgrade.sh [--check]` | build this checkout and install it once no session is working |
 | `scripts/apply-upgrade.sh` | the install step: back up the database, swap, health-check, roll back; then the web app |
 | `scripts/web-install.sh` | build `web/`, and run a build as the user unit `zen-web` on :4400, with rollback |
-| `scripts/self-update.sh` | `zen upgrade`: pull `main`, then `upgrade.sh` |
+| `scripts/self-update.sh` | `zen upgrade`: `origin/main` into the install checkout (`~/.local/src/zenbot`, never the dev checkout), then its `upgrade.sh` |
 | `scripts/dev.sh` | a dev kernel on :18100 with its own home and database |
 | `scripts/db.sh`, `scripts/storage.py` | SQLite helpers and online backups |
 | `scripts/update-engines.sh [--check]` | keep the Claude Code and Codex CLIs current, with rollback |

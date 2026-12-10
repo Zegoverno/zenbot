@@ -6,7 +6,7 @@
   // Settings). Bottom right, a quick-control ring (after Logitech's Actions Ring): one button that
   // fans out the everyday actions.
   // Panels: Home and the views stand alone (one panel); a chat opens full width, and a tab picked
-  // while in a chat opens beside it (two panels, desktop only), with Preview and a plugin command's
+  // while in a chat opens beside it (two panels, desktop only), with Browser and a plugin command's
   // panel as extra tabs there.
   // On a phone, one thing at a time: the tab bar picks a full-screen view, and a chat is reached by
   // picking it in Sessions; the chat then takes the whole screen, with a back arrow.
@@ -27,7 +27,7 @@
   import Settings from './views/Settings.svelte';
   import Routines from './views/Routines.svelte';
   import Home from './views/Home.svelte';
-  import Preview from './views/Preview.svelte';
+  import BrowserPanel from './views/BrowserPanel.svelte';
   import Chat from './Chat.svelte';
   import PluginFrame from './PluginFrame.svelte';
   import { hand as handToAgent, type T as TaskT } from './views/taskstore.svelte.ts';
@@ -38,7 +38,8 @@
   import Icon from './Icon.svelte';
   import { ICONS } from './icons.ts';
   import { commands as registerCommands, ui, install, setPanes, focusPane, focused, toggleFocus, toggleSide, filesPanel, cursorRow, moveCursor, pressCursor, findCursor, GOTO, type PanelKind } from './keys.svelte.ts';
-  import { app, start, pickTab, openTab, openSession, closeChat, showFile, split as isSplit, tabOn, notice, setAgent } from './app.svelte.ts';
+  import { watchVersion } from './version.ts';
+  import { app, start, pickTab, openTab, openSession, closeChat, showFile, split as isSplit, tabOn, notice, setAgent, closeBrowserOnPhone } from './app.svelte.ts';
   import { me, board, agents, agentOf, kids, loadKid, loadMe, loadBoard, loadArchived, moveArchived, loadAgents, loadModels, waitingCount, findSession, type Session } from './live.svelte.ts';
   import { chat, findView, games, loadPlugins, panel, plugins, views as pluginViews } from './plugins.svelte.ts';
   import { onTopic, startLive } from './events.svelte.ts';
@@ -102,12 +103,12 @@
 
   const split = $derived(isSplit());
   const showView = $derived(app.screen === 'view' || split);
-  /** The tabs: Home, the built-ins, each enabled plugin's views; beside a chat, Preview and a plugin command's panel too. */
+  /** The tabs: Home, the built-ins, each enabled plugin's views; beside a chat, Browser and a plugin command's panel too. */
   const tabs = $derived([
     { key: 'home', label: 'Home', icon: 'home' },
     ...TABS.map((t) => ({ ...t, icon: t.key })),
     ...pluginViews().map((v) => ({ key: v.key, label: v.title, icon: 'plugin' })),
-    ...(app.session ? [{ key: 'preview', label: 'Preview', icon: 'preview' }] : []),
+    ...(app.session ? [{ key: 'browser', label: 'Browser', icon: 'browser' }] : []),
     ...(app.screen === 'chat' && !app.narrow && panel.current ? [{ key: 'panel', label: panel.current.title, icon: 'plugin' }] : []),
   ]);
 
@@ -231,7 +232,7 @@
     if (!v) return null;
     if (v === 'files') return filesPanel.kind;
     if (v === 'panel' || v.startsWith('plugin:')) return 'plugin';
-    return (['sessions', 'subagent', 'tasks', 'routines', 'agents', 'games', 'preview', 'settings'] as string[]).includes(v) ? (v as PanelKind) : 'plugin';
+    return (['sessions', 'subagent', 'tasks', 'routines', 'agents', 'games', 'browser', 'settings'] as string[]).includes(v) ? (v === 'browser' && app.browserMode === 'local' ? 'preview' : v as PanelKind) : 'plugin';
   });
   const kinds = $derived.by((): PanelKind[] => {
     if (app.screen === 'home') return ['home'];
@@ -350,7 +351,11 @@
     ]));
 
   onMount(() => {
+    const mq = matchMedia('(max-width: 900px)');
+    const fit = () => (app.narrow = mq.matches);
+    fit();
     void start();
+    const stopVersion = watchVersion();
     void loadPlugins();
     void loadMe();
     void loadAgents();
@@ -375,9 +380,6 @@
       onTopic(['plugins', 'skills'], loadPlugins),
       onTopic('jobs', loadRoutines),
     ];
-    const mq = matchMedia('(max-width: 900px)');
-    const fit = () => (app.narrow = mq.matches);
-    fit();
     mq.addEventListener('change', fit);
     const sys = matchMedia('(prefers-color-scheme: dark)');
     const sysFit = () => (sysDark = sys.matches);
@@ -392,6 +394,7 @@
       uninstall();
       offs.forEach((off) => off());
       stopLive();
+      stopVersion();
       mq.removeEventListener('change', fit);
       sys.removeEventListener('change', sysFit);
       removeEventListener('zen-theme', sync);
@@ -416,7 +419,7 @@
 {/snippet}
 
 {#snippet vclose()}
-  {#if app.narrow && app.screen === 'view' && app.session}<button class="icon back" title="Back to the chat" aria-label="Back to the chat" onclick={() => { app.screen = 'chat'; app.view = null; }}>‹</button>{:else if split}<button class="icon vclose" title="Close the panel" aria-label="Close the panel" onclick={() => (app.view = null)}>×</button>{/if}
+  {#if app.narrow && app.screen === 'view' && app.session}<button class="icon back" title="Back to the chat" aria-label="Back to the chat" onclick={() => { if (app.view === 'browser') closeBrowserOnPhone(); else { app.screen = 'chat'; app.view = null; } }}>‹</button>{:else if split}<button class="icon vclose" title="Close the panel" aria-label="Close the panel" onclick={() => (app.view = null)}>×</button>{/if}
 {/snippet}
 
 {#snippet row(s: Session)}
@@ -578,9 +581,9 @@
       {:else if app.view === 'settings'}
         <header class="vh"><h2>Settings</h2><span class="sp"></span>{@render vclose()}</header>
         <Settings {theme} setTheme={(t) => (theme = t)} ask={askAgent} openFile={showFile} />
-      {:else if app.view === 'preview'}
-        <header class="vh"><h2>Preview</h2><span class="sp"></span>{@render vclose()}</header>
-        <div class="frame"><Preview /></div>
+      {:else if app.view === 'browser'}
+        <header class="vh"><h2>Browser</h2><span class="sp"></span>{@render vclose()}</header>
+        <div class="frame"><BrowserPanel /></div>
       {:else if app.view === 'panel' && panel.current}
         <header class="vh"><h2>{panel.current.title}</h2><span class="sp"></span>{@render vclose()}</header>
         <div class="frame">{#key panel.current.n}<PluginFrame plugin={panel.current.plugin} ui={panel.current.ui} pane={app.screen === 'chat' ? 'side' : 'home'} slot="view" title={panel.current.title} input={panel.current.input} result={panel.current.result} />{/key}</div>
@@ -605,7 +608,7 @@
 {/if}
 
 {#if app.notice}
-  <div class="toast" role="status">{app.notice}{#if app.undo}<button onclick={() => { app.undo?.(); notice(''); }}>Undo</button>{/if}</div>
+  <div class="toast" role="status">{app.notice}{#if app.undo}<button onclick={() => { const run = app.undo; notice(''); run?.(); }}>{app.undoLabel}</button>{/if}</div>
 {/if}
 
 <style>
@@ -743,6 +746,7 @@
   /* the focused panel: a thin accent outline; a list's cursor row; the go-to's hint */
   .pane.focused { border-color: color-mix(in srgb, var(--accent) 70%, var(--faint)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent), 0 1px 2px var(--shadow); }
   .pane { outline: none; }
+  .pane[hidden] { display: none; }
   :global([data-cur]) { background: color-mix(in srgb, var(--accent) 14%, var(--paper)) !important; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 60%, transparent); }
   .gohint { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 30; display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; padding: 9px 16px; border-radius: 12px; background: var(--ink); color: var(--paper); font-size: 13px; max-width: calc(100vw - 32px); box-shadow: 0 10px 30px var(--shadow); }
   .gohint kbd { border-color: color-mix(in srgb, var(--paper) 40%, transparent); color: var(--paper); }

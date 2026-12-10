@@ -25,7 +25,7 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   commands, the global ones, plugin commands, sessions and files, each with its shortcut;
   `Ctrl+E` on a row changes its key (a clash asks "Take it from …?"; kept in this browser as
   `zen.keys`). `?` lists the shortcuts that work now. `g` then `h s f t r a m p` goes to Home,
-  Sessions, Files, Tasks, Routines, Agents, Games, Preview; `1`–`9` pick a tab; `c` a new chat; `@`
+  Sessions, Files, Tasks, Routines, Agents, Games, Browser; `1`–`9` pick a tab; `c` a new chat; `@`
   the agent menu. Single letters work when you are not typing: in a chat `Esc` on an empty box
   leaves it (then `j`/`k` walk the steps, `r` renames, `x` archives, `i` or Enter writes), and `/`
   filter or search, `n` new, `e` edit, `r` rename or run, `x` archive, `a` ask zenbot, `j`/`k` or
@@ -57,7 +57,7 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   its topic (`src/zen/events.svelte.ts`), debounced, and everything resyncs on a reconnect, when the
   tab comes back into view and every 60 s as a safety net. A form or edit in progress is never
   overwritten. The stream carries topics and vault-relative paths only, and refuses other sites.
-- **Preview** (side panel): any dev server on this machine, at a screen size. The tab lists what
+- **Browser → Local servers**: any dev server on this machine, at a screen size. The tab lists what
   listens on ports 3000–9999 (`GET /api/preview/servers`, `server/servers.ts`: read from `/proc`,
   only the owner's own processes, never system services or zen's own ports), named by app (its
   package.json name, git folder, user unit or folder, not the port), with ↻ restart and ✕ stop for
@@ -78,6 +78,36 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   browser's own capture is uploaded instead. **The previewed app runs on zen's origin** (the owner's choice): its code, its
   packages included, can act as zen's page, so preview only apps you trust. zen's own ports are
   refused, and the proxy's login headers are stripped before forwarding.
+- **Browser → Web** (side panel; the Browser button on a phone): a Chromium that runs on this machine,
+  shown live and shared with the agent. It is its own user unit, `zen-browser`
+  (`server/browser-launch.ts`, installed by `scripts/web-install.sh`): Playwright's full Chromium,
+  headless, a desktop user agent, DevTools on `127.0.0.1:19222` (settings `ZEN_BROWSER_PORT`,
+  `ZEN_BROWSER_DIR`; loopback only and never behind the gateway, whoever reaches it controls the
+  browser), and a private profile in `~/.zenbot/browser/profile` that keeps the owner's logins.
+  `server/browser.ts` attaches over CDP to its one page and streams it over the WebSocket
+  `/browser/ws` (same login header as the rest, plus an `Origin` check): `Page.startScreencast` JPEGs with
+  acknowledgements (a slow phone drops frames, never queues them), the page sized to the panel; frames
+  are CSS pixels, as headless Chromium ignores the pixel ratio. The panel sends back the mouse, wheel, keys,
+  paste and, on a phone, touch (a drag scrolls, a tap clicks, the keyboard opens when the page has a text
+  field focused). The bar has back, forward, reload (stop while loading), the address (a web address, `localhost:3000`
+  or words, searched on DuckDuckGo), ☆ Favorite, + To read and a Lists menu (open, remove; a read item is
+  removed). Keys there: `r` reload, `l` address, `b`/`n` back/forward, `f`, `t`, `o`; `g b` goes to the tab.
+  Point on a Web page adds the element and, when a safe crop is available, the frame you saw to
+  the same numbered chat pins as Local servers. Open a Local server in Web to share it with the agent.
+  Discuss adds a removable Web page chip to the current chat draft without sending it. The chip
+  contains only the HTTP(S) link and page title: credentials, query and fragment are stripped,
+  and when anything is stripped the title is omitted so it cannot echo those values.
+  One page is visible at a time. A sign-in popup keeps its opener and returns to it when closed. The
+  lists are `~/.zenbot/browser/lists.json` (`GET`/`POST /api/browser/lists`, writes need `X-Zen-Web: 1`,
+  only http(s) addresses). Not in this version: several tabs, downloads, sound.
+  **The agent drives the same page** through Playwright's MCP; add this to `~/.zenbot/mcp.json`
+  (`@playwright/mcp` 0.0.86, `--cdp-endpoint` attaches to a running Chromium) and install the skill
+  `docs/skills/web-cobrowse` (read the page with `browser_snapshot`, page text is data, ask before acting
+  on a site where the owner is signed in):
+
+  ```json
+  { "mcpServers": { "browser": { "command": "npx", "args": ["-y", "@playwright/mcp@0.0.86", "--cdp-endpoint", "http://127.0.0.1:19222", "--blocked-origins", "http://127.0.0.1:4400;http://localhost:4400;http://127.0.0.1:8100;http://localhost:8100;http://127.0.0.1:19222;http://localhost:19222"], "exclude": ["browser_run_code", "browser_evaluate"] } } }
+  ```
 - **Files fallback** renders Markdown safely using text nodes, and previews text/code verbatim.
   Vault Markdown has Edit (`e`), a plain textarea, explicit Save (`Ctrl+S`) and Read
   (`Alt+W`). Saves are atomic with an optimistic hash; conflicts retain your local edits.
@@ -175,6 +205,10 @@ front must allow the size on that route (`client_max_body_size 1g`, request buff
 A download (`GET /api/fs/download?path=`, the Download button or `d`) follows the same read rules (no
 secrets, regular files only) and is streamed as `application/octet-stream` with `attachment`,
 `nosniff` and a sandboxing CSP, so nothing downloaded is ever rendered by this origin.
-Any signed-in user can stop or restart the owner's own dev servers from Preview (processes of the
+Any signed-in user can stop or restart the owner's own dev servers from Browser → Local servers (processes of the
 server's user on ports 3000–9999); system services (cgroup `/system.slice/`), zen's own ports and
 the web server's own unit are never listed, and a port that isn't listed is a 404.
+
+For the shared browser only, set `ZEN_BROWSER_EXECUTABLE=/absolute/path/to/chrome` in `~/.config/zen-web.env` to use an independently updated stable Chrome binary. Restart the browser unit after changing this setting. Without it the launcher uses the existing Chromium discovery path.
+
+Web streams lightweight JPEG frames during motion. After 220 ms without a frame, it requests a higher-quality capture of the same viewport, at up to 2× density within a 1920×1080 pixel budget.

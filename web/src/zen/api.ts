@@ -362,6 +362,14 @@ export const routines = {
 
 /** A dev server listening on this machine (server/servers.ts). */
 export interface DevServer { port: number; name: string; command: string; cwd: string; unit: string | null; pid: number }
+/** The Browser tab's Favorites and To-read (server/browser.ts). */
+export interface BrowserItem { url: string; title: string; added: string }
+export interface BrowserLists { favorites: BrowserItem[]; toread: BrowserItem[] }
+export const browserLists = {
+  get: () => call<BrowserLists>('GET', '/api/browser/lists'),
+  change: (list: 'favorites' | 'toread', action: 'add' | 'remove', url: string, title = '') => call<BrowserLists>('POST', '/api/browser/lists', { list, action, url, title }),
+};
+
 export const files = {
   home: () => call<{ home: string; vault: string }>('GET', '/api/fs/home'),
   /** A Preview pin's screenshot, taken on the server (server/shot.ts). */

@@ -10,14 +10,14 @@
 
 import { files } from './api.ts';
 
-/** A tab key: a built-in view, Settings, the subagent panel, Preview, a plugin command's panel or a plugin view. */
-export type View = 'home' | 'sessions' | 'files' | 'tasks' | 'routines' | 'agents' | 'games' | 'settings' | 'subagent' | 'panel' | 'preview' | `plugin:${string}`;
+/** A tab key: a built-in view, Settings, the subagent panel, Browser, a plugin command's panel or a plugin view. */
+export type View = 'home' | 'sessions' | 'files' | 'tasks' | 'routines' | 'agents' | 'games' | 'settings' | 'subagent' | 'panel' | 'browser' | `plugin:${string}`;
 /** Kept for the plugin host's context: 'home' a view on its own, 'side' beside a chat. */
 export type Pane = 'home' | 'side';
 /** The built-in tabs, in order (Home first); plugin views come after them. */
 export const VIEWS: View[] = ['sessions', 'files', 'tasks', 'routines', 'agents', 'games'];
 const isView = (v: string | null): v is View =>
-  !!v && (VIEWS.includes(v as View) || ['settings', 'preview', 'panel', 'subagent'].includes(v) || /^plugin:[a-z0-9-]{2,40}\/[A-Za-z0-9._-]+$/.test(v));
+  !!v && (VIEWS.includes(v as View) || ['settings', 'browser', 'panel', 'subagent'].includes(v) || /^plugin:[a-z0-9-]{2,40}\/[A-Za-z0-9._-]+$/.test(v));
 
 export type Reveal = { path: string; n: number; open?: boolean; edit?: boolean };
 
@@ -25,6 +25,7 @@ export const app = $state({
   screen: 'home' as 'home' | 'chat' | 'view',
   /** The view picked in the tab bar: the right panel beside a chat, or the page on its own. */
   view: null as View | null,
+  browserMode: 'web' as 'web' | 'local',
   /** Where a chat's back arrow (phone) goes. */
   back: 'home' as 'home' | 'view',
   /** The open chat's session; 'new' a chat whose session starts with its first prompt. */
@@ -54,6 +55,8 @@ export const app = $state({
   /** A one-line note at the bottom (cleared after a while), with an optional Undo. */
   notice: '',
   undo: null as null | (() => void),
+  /** The label of the notice's button (Undo unless the notice says otherwise). */
+  undoLabel: 'Undo',
   /** Sessions waiting on the owner, for the tab title. */
   waiting: 0,
   /** The open chat is working (the orb breathes). */
@@ -65,9 +68,10 @@ export const app = $state({
 });
 
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
-export function notice(text: string, ms = 6000, undo: (() => void) | null = null) {
+export function notice(text: string, ms = 6000, undo: (() => void) | null = null, label = 'Undo') {
   app.notice = text;
   app.undo = undo;
+  app.undoLabel = label;
   clearTimeout(noticeTimer);
   if (text) noticeTimer = setTimeout(() => ((app.notice = ''), (app.undo = null)), ms);
 }
@@ -79,8 +83,9 @@ export const tabOn = (k: string) => (k === 'home' ? app.screen === 'home' : app.
 
 function url(): string {
   const p = new URLSearchParams();
-  if (app.screen === 'chat' && app.session) p.set('s', app.session);
+  if (app.session && (app.screen === 'chat' || (app.screen === 'view' && app.view === 'browser'))) p.set('s', app.session);
   if (app.screen !== 'home' && app.view && app.view !== 'subagent' && app.view !== 'panel') p.set('view', app.view);
+  if (app.view === 'browser' && app.browserMode === 'local') p.set('mode', 'local');
   if (app.screen === 'view' && app.view === 'settings' && app.settings === 'marketplace') p.set('tab', 'marketplace');
   const q = p.toString();
   return q ? `/?${q}` : '/';
@@ -99,8 +104,9 @@ export function fromUrl() {
   const s = p.get('s');
   const v = p.get('view');
   app.session = s;
-  app.view = isView(v) && v !== 'home' ? v : null;
-  app.screen = s ? 'chat' : app.view ? 'view' : 'home';
+  app.view = v === 'preview' ? 'browser' : isView(v) && v !== 'home' ? v : null;
+  app.browserMode = v === 'preview' || p.get('mode') === 'local' ? 'local' : 'web';
+  app.screen = s && !(app.view === 'browser' && app.narrow) ? 'chat' : app.view ? 'view' : 'home';
   if (app.view === 'settings' && p.get('tab') === 'marketplace') app.settings = 'marketplace';
   const file = p.get('file');
   if (file && app.view === 'files') app.reveal = { path: file, n: app.reveal.n + 1, open: true, edit: p.has('edit') };
@@ -138,6 +144,7 @@ export async function start() {
 
 /** A tab picked in the tab bar: Home alone; beside an open chat (desktop) it toggles the right panel. */
 export function pickTab(k: string) {
+  if (k === 'preview') return openTab(k);
   app.filesFrom = null;
   if (k === 'home') {
     app.screen = 'home';
@@ -158,7 +165,23 @@ export function setAgent(id: string) {
 
 /** Open a tab, never toggling it shut (menu and ring shortcuts). */
 export function openTab(k: string) {
-  if (!tabOn(k)) pickTab(k);
+  if (k === 'preview') {
+    app.browserMode = 'local';
+    k = 'browser';
+  }
+  if (!tabOn(k) || (k === 'browser' && app.narrow && app.screen === 'chat')) pickTab(k);
+  else if (k === 'browser') push();
+}
+
+export function setBrowserMode(mode: typeof app.browserMode) {
+  app.browserMode = mode;
+  push();
+}
+
+export function closeBrowserOnPhone() {
+  app.screen = 'chat';
+  app.view = null;
+  push();
 }
 
 /** Open a chat ('new': a fresh one, as `agent`). */

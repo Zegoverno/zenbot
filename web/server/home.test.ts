@@ -54,6 +54,12 @@ describe('vault filesystem', () => {
     for (const f of ['token', 'env', 'matrix.env', 'zen.sqlite3', 'matrix']) await expect(home.read(path.join(base, '.zenbot', f))).rejects.toMatchObject({ status: 403 });
     const names = (await home.list(path.join(base, '.zenbot'))).entries.map((e) => e.name);
     expect(names).toEqual([]);
+    // The VM browser's profile holds its cookies and logins; its lists are plain.
+    await fs.mkdir(path.join(base, '.zenbot', 'browser', 'profile'), { recursive: true });
+    await fs.writeFile(path.join(base, '.zenbot', 'browser', 'profile', 'Cookies'), 'secret');
+    await fs.writeFile(path.join(base, '.zenbot', 'browser', 'lists.json'), '{}');
+    await expect(home.read(path.join(base, '.zenbot', 'browser', 'profile', 'Cookies'))).rejects.toMatchObject({ status: 403 });
+    expect((await home.list(path.join(base, '.zenbot', 'browser'))).entries.map((e) => e.name)).toEqual(['lists.json']);
     await expect(home.create('/usr', 'x')).rejects.toMatchObject({ status: 403 });
     await expect(home.mkdir(base, 'x')).rejects.toMatchObject({ status: 403 });
   });

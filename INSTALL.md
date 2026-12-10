@@ -18,7 +18,8 @@ your user: its shell commands run on the host with your permissions.
    Claude Code and Codex CLIs if missing; installs Rust and builds zenbot (several minutes the first
    time); writes `~/.zenbot/env` and the API token; installs the `zenbot` service (database
    `~/.zenbot/zen.sqlite3`) and the native SearXNG web search (`zen-searxng`); builds the web app
-   and runs it as the user service `zen-web` on 127.0.0.1:4400; and links `zen` into
+   and runs it as the user service `zen-web` on 127.0.0.1:4400 (with the user service `zen-browser`, the
+   Chromium behind the web app's Browser tab, DevTools on 127.0.0.1:19222); and links `zen` into
    `~/.local/bin`.
 
 2. Check it: `zen status`. `kernel`, `database` and `worker:engine` say `ok`; `claude` and `codex`
@@ -44,7 +45,8 @@ Optional, in `~/.zenbot/env` (MAP.md lists every setting): `OPENROUTER_API_KEY` 
 `ZEN_S1_MODEL=openrouter/typesafe/jev-1.13` turn on System One and search embeddings;
 `BRAVE_API_KEY` or `TAVILY_API_KEY` switch web search to that API. MCP servers go in
 `~/.zenbot/mcp.json` (Claude Code's `mcpServers` shape; secrets as `${VAR}` from `env`, given only
-to a server that lists them in `allow_env`); `zen mcp login <server>` signs in to a remote one.
+to a server that lists them in `allow_env`); `zen mcp login <server>` signs in to a remote one. For the
+agent to share the Browser tab, add the `browser` server from `web/README.md` (Playwright's MCP).
 After changing `env`, restart the service from outside a zen session: `sudo systemctl restart zenbot`.
 
 ## Updating

@@ -170,6 +170,9 @@ const cardsPlugin = {
   contributes: { games: [{ id: 'solitaire', title: 'Solitaire', description: 'Patience.', ui: 'ui://zencards/app' }] },
 };
 const installedPlugins = [fxPlugin];
+// The kernel's version (GET /api/version) and the upgrades asked for (POST /api/upgrade).
+let kernelVersion = { running: 'aaa1111', latest: 'aaa1111', behind: 0, available: false };
+let upgrades = 0;
 const openerDefaults = {};
 const market = [
   { name: 'zenfx', title: 'Fixture', description: 'A test plugin.', version: '0.0.9', update_available: false, kernel: ['files:read'], contributes: ['views', 'openers', 'games', 'commands'] },
@@ -239,6 +242,8 @@ const kernel = createServer(async (req, res) => {
     res.on('close', () => eventClients.delete(res));
     return;
   }
+  if (r === 'GET /api/version') return json(res, kernelVersion);
+  if (r === 'POST /api/upgrade') { upgrades++; return json(res, { started: true }); }
   if (r === 'GET /api/board') {
     // Archived sessions (a plain one and a job, like vault-sync) come only when asked for; job runs
     // are left out with jobs=false.
@@ -523,8 +528,35 @@ kernel.on('upgrade', (req, socket) => {
 });
 kernel.listen(KERNEL, '127.0.0.1');
 
+// The VM browser (the Browser tab's Chromium), started by the real launcher on its own port and a
+// scratch profile, and a page of ours for it to show.
+const BR_CDP = Number(process.env.ZEN_E2E_BROWSER_PORT ?? 4430);
+const BR_PAGE = BR_CDP + 1;
+const vmBrowser = spawn(process.execPath, ['server/browser-launch.ts'], {
+  env: { ...process.env, ZEN_BROWSER_PORT: String(BR_CDP), ZEN_BROWSER_DIR: path.join(HOME, '.zenbot/browser'), ZEN_WEB_CHROMIUM: chromium.executablePath(), ...(process.getuid?.() === 0 ? { ZEN_BROWSER_NO_SANDBOX: '1' } : {}) },
+  stdio: 'ignore',
+});
+process.on('exit', () => vmBrowser.kill());
+const reported = {};
+const TEST_PAGE = `<!doctype html><title>zen test page</title><body style="margin:0;height:3000px;font:16px sans-serif">
+<div id="btn" style="position:absolute;left:20px;top:20px;width:200px;height:100px;background:rgb(255,0,0)" onclick="this.style.background=this.style.background==='rgb(0, 0, 255)'?'rgb(255,0,0)':'rgb(0,0,255)';document.title='clicked'"></div>
+<input id="in" style="position:absolute;left:20px;top:150px;width:300px;height:40px;font-size:18px">
+<a href="/second" style="position:absolute;left:20px;top:220px;font-size:20px">second page</a>
+<a href="/popup" target="_blank" style="position:absolute;left:20px;top:260px;font-size:20px">popup</a>
+<button id="signin" style="position:absolute;left:20px;top:300px;width:200px;height:40px" onclick="window.open('/auth', 'auth', 'width=400,height=300')">sign in</button>
+<script>addEventListener('message', (e) => fetch('/report?msg=' + encodeURIComponent(e.data)));
+document.getElementById('in').oninput = (e) => fetch('/report?typed=' + encodeURIComponent(e.target.value));
+addEventListener('touchstart', () => fetch('/report?touch=native'), {passive:true});
+addEventListener('scroll', () => fetch('/report?scroll=' + Math.round(scrollY)));</script>`;
+const testPage = createServer((req, res) => {
+  const u = new URL(req.url, 'http://x');
+  if (u.pathname === '/report') { for (const [k, v] of u.searchParams) reported[k] = v; return res.end('ok'); }
+  res.writeHead(200, { 'content-type': 'text/html' });
+  res.end(u.pathname === '/second' ? '<!doctype html><title>second</title><h1>second page</h1>' : u.pathname === '/auth' ? '<!doctype html><title>auth</title><script>opener.postMessage("signed-in", "*"); setTimeout(() => close(), 150)</script>' : u.pathname === '/popup' ? '<!doctype html><title>popup page</title><h1>popup</h1>' : TEST_PAGE);
+}).listen(BR_PAGE, '127.0.0.1');
+
 const server = spawn(process.execPath, ['server/main.ts', '--dev'], {
-  env: { ...process.env, ZEN_WEB_HOME: HOME, ZEN_WEB_ROOT: VAULT, ZEN_WEB_PORT: String(PORT), ZEN_WEB_AUTH: 'off', ZEN_WEB_PREVIEW_SYSTEM: '1', ZEN_URL: `http://127.0.0.1:${KERNEL}`, ZEN_TOKEN_FILE: path.join(HOME, '.zenbot/token'), ZEN_BIN },
+  env: { ...process.env, ZEN_WEB_HOME: HOME, ZEN_WEB_ROOT: VAULT, ZEN_WEB_PORT: String(PORT), ZEN_WEB_AUTH: 'off', ZEN_WEB_PREVIEW_SYSTEM: '1', ZEN_BROWSER_PORT: String(BR_CDP), ZEN_URL: `http://127.0.0.1:${KERNEL}`, ZEN_TOKEN_FILE: path.join(HOME, '.zenbot/token'), ZEN_BIN },
   stdio: ['ignore', 'pipe', 'inherit'],
 });
 await new Promise((ok, fail) => {
@@ -653,18 +685,20 @@ try {
   assert.equal(await page.locator('.qc.open').count(), 1, 'the ring opens');
   assert.ok((await page.locator('.qc .qa').count()) >= 4, 'the ring has its actions');
   await page.getByRole('button', { name: 'Theme' }).click();
-  assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+  await untilAsync(async () => (await page.locator('html').getAttribute('data-theme')) === 'dark', 'theme becomes dark');
   await page.reload();
-  assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+  await untilAsync(async () => (await page.locator('html').getAttribute('data-theme')) === 'dark', 'theme becomes dark');
   await page.getByRole('button', { name: 'Quick actions' }).click();
   await page.getByRole('button', { name: 'Theme' }).click();
-  assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+  await untilAsync(async () => (await page.locator('html').getAttribute('data-theme')) === 'light', 'theme becomes light');
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await page.getByRole('tab', { name: 'Routines' }).isVisible());
   await page.goto(`${base}/?s=s1`);
   await page.locator('textarea').first().fill('keep this draft');
-  await page.getByRole('button', { name: 'Preview', exact: true }).click();
-  await page.getByRole('heading', { name: 'Preview' }).waitFor();
+  await page.getByRole('button', { name: 'Browser', exact: true }).click();
+  await page.getByRole('heading', { name: 'Browser' }).waitFor();
+  await page.getByRole('button', { name: 'Local servers', exact: true }).click();
+  await page.getByLabel('preview address').waitFor();
   await page.getByRole('button', { name: 'Back to the chat' }).click();
   assert.equal(await page.locator("textarea").first().inputValue(), "keep this draft");
 
@@ -1416,9 +1450,8 @@ try {
   await page.getByRole('button', { name: 'Use suggestion' }).click();
   assert.equal(await box.inputValue(), 'Thursday, just me');
   await page.setViewportSize({ width: 1300, height: 850 });
-  // Clear with keyboard input and wait for the bound composer state, not just the DOM value.
-  await box.press('ControlOrMeta+a');
-  await box.press('Backspace');
+  // Clear through the input event; the viewport change may still be moving focus.
+  await box.fill('');
   await page.getByRole('button', { name: 'Tab: use suggestion' }).waitFor();
   await page.locator('.opts button', { hasText: 'Friday' }).click();
   await page.locator('.opts button', { hasText: 'The team' }).click();
@@ -1656,7 +1689,13 @@ try {
 <script>document.getElementById('hero').__svelte_meta = { loc: { file: 'src/Hero.svelte', line: 7, column: 2 } }; document.getElementById('hero').onclick = () => { document.title = 'clicked'; }; console.error('fixture boom');</script></body></html>`);
   }).listen(APP_PORT, '127.0.0.1');
   try {
-    await page.getByRole('tab', { name: 'Preview', exact: true }).click();
+    const browserTab = page.getByRole('tab', { name: 'Browser', exact: true });
+    const local = page.getByRole('button', { name: 'Local servers', exact: true });
+    assert.equal(await page.getByRole('tab', { name: 'Preview', exact: true }).count(), 0, 'one Browser tab');
+    await browserTab.click();
+    await local.click();
+    assert.equal(await local.getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('canvas.br-canvas').count(), 0, 'Local is the direct preview, not the stream');
     const addr = page.getByLabel('preview address');
     await addr.fill('http://example.com:5173/');
     await addr.press('Enter');
@@ -1778,9 +1817,333 @@ try {
       child.kill('SIGKILL');
       rmSync(path.dirname(throwaway), { recursive: true, force: true });
     }
+    if (shots) await page.screenshot({ path: `${shotDir}/browser-local-1300.png` });
+    const webAddr = page.getByLabel('browser address');
+    await page.getByRole('button', { name: 'Open current address in Web' }).click();
+    const vmNested = `http://127.0.0.1:${APP_PORT}/nested/page?q=one#two`;
+    await untilAsync(async () => (await webAddr.inputValue()) === vmNested, 'share follows Local path, query and fragment');
+    await local.click();
+    await routeIs(nested);
+    assert.ok(await forward.isDisabled() && !(await back.isDisabled()), 'switching modes retains the Local iframe and history');
     await page.getByRole('tab', { name: 'Files', exact: true }).click();
+    await page.keyboard.press('g');
+    await page.keyboard.press('p');
+    await addr.waitFor();
+    assert.equal(await local.getAttribute('aria-pressed'), 'true', 'g p still opens Local');
+    await routeIs(nested);
+    let streamOpened = false;
+    const watch = (ws) => { if (ws.url().endsWith('/browser/ws')) streamOpened = true; };
+    page.on('websocket', watch);
+    await page.goto(`${base}/?s=s1&view=preview`);
+    await devFrame.locator('#hero').waitFor();
+    assert.equal(streamOpened, false, 'a legacy Preview link lands directly in Local and never connects to Chromium');
+    page.off('websocket', watch);
+    await page.getByRole('button', { name: 'dev servers', exact: true }).click();
+    await row(APP_PORT).getByRole('button', { name: `Open ${appName} in Web`, exact: true }).click();
+    await webAddr.waitFor();
+    await untilAsync(async () => (await webAddr.inputValue()) === vmNested, 'share from the server list opens Web');
   } finally {
     devApp.close();
+  }
+
+  // Browser: the VM browser's page streamed into the panel (server/browser.ts), the owner's
+  // mouse, keys, paste, wheel and touch sent back, the address bar, one tab, and the lists.
+  {
+    const addr = page.getByLabel('browser address');
+    const openTab = async () => {
+      if (await addr.isVisible()) return;
+      const tab = page.getByRole('tab', { name: 'Browser', exact: true });
+      if (await tab.getAttribute('aria-selected') !== 'true') await tab.click();
+      await page.getByRole('button', { name: 'Web', exact: true }).click();
+    };
+    await openTab();
+    const canvas = page.locator('.pane.view canvas.br-canvas');
+    const frames = async () => Number((await canvas.getAttribute('data-frames')) ?? 0);
+    await untilAsync(async () => (await frames()) >= 1 && (await page.locator('.br-status').count()) === 0, 'the Browser tab streams a first frame');
+    const pixelOf = (c, x, y) => c.evaluate((el, [x, y]) => {
+      const d = el.getContext('2d').getImageData((x * el.width) / parseFloat(el.style.width), (y * el.height) / parseFloat(el.style.height), 1, 1).data;
+      const [r, g, b] = d; // JPEG: near, not exact
+      return r > 200 && g < 60 && b < 60 ? 'red' : b > 200 && r < 60 && g < 60 ? 'blue' : `${r},${g},${b}`;
+    }, [x, y]);
+    const pixel = (x, y) => pixelOf(canvas, x, y);
+    const lists = () => JSON.parse(readFileSync(path.join(HOME, '.zenbot/browser/lists.json'), 'utf8'));
+    const pageUrl = `http://127.0.0.1:${BR_PAGE}/`;
+    // The address bar: a bare host:port opens as a web address, and the page streams.
+    await addr.fill(`127.0.0.1:${BR_PAGE}`);
+    await addr.press('Enter');
+    await untilAsync(async () => (await addr.inputValue()) === pageUrl, 'the address bar follows the page');
+    await untilAsync(async () => (await pixel(70, 70)) === 'red', 'the streamed frame shows the test page (a red box)');
+    // Discuss uses the current page, not the address being edited, and never sends or changes the draft.
+    const discuss = page.getByRole('button', { name: 'Discuss page', exact: true });
+    const pageChip = page.getByLabel('context from Web page', { exact: true });
+    const composer = page.getByRole('textbox', { name: 'message', exact: true });
+    const privateUrl = `${pageUrl}?token=discussion-secret#private-fragment`;
+    await addr.fill(privateUrl);
+    await addr.press('Enter');
+    await untilAsync(async () => (await addr.inputValue()) === privateUrl, 'the browser is on a URL with private components');
+    const beforeDiscuss = prompts.length;
+    await composer.fill('What is this page for?');
+    await addr.fill('https://not-navigated.example/');
+    await discuss.click();
+    await pageChip.waitFor();
+    assert.equal(await pageChip.getAttribute('title'), `URL: ${pageUrl}`, 'the draft contains only the redacted address');
+    assert.equal(await pageChip.locator('img').count(), 0, 'Discuss never attaches a screenshot');
+    assert.equal(await composer.inputValue(), 'What is this page for?');
+    assert.equal(prompts.length, beforeDiscuss, 'Discuss does not send the draft');
+    await page.getByRole('button', { name: 'send', exact: true }).click();
+    await until(() => prompts.length > beforeDiscuss, 'a normal Send submits the draft with its Web page chip');
+    assert.deepEqual(prompts.slice(beforeDiscuss), [
+      `<app_context>\n<plugin name="Web page">\nURL: ${pageUrl}\n</plugin>\n</app_context>\n\nWhat is this page for?`,
+    ], 'only safe metadata and the typed draft reach the kernel');
+    await pageChip.waitFor({ state: 'detached' });
+    await page.getByText('Streaming answer, done.').last().waitFor();
+    await addr.fill(pageUrl);
+    await addr.press('Enter');
+    await untilAsync(async () => (await addr.inputValue()) === pageUrl, 'the browser returns to the clean URL');
+    // Other schemes never open: the page stays.
+    await addr.fill('file:///etc/passwd');
+    await addr.press('Enter');
+    await page.waitForTimeout(400);
+    assert.equal(await addr.inputValue(), pageUrl, 'file: is refused');
+    const at = async (x, y) => { const b = await canvas.boundingBox(); return [b.x + x, b.y + y]; };
+    const webPoint = page.getByRole('button', { name: 'Point', exact: true });
+    const webChip = page.getByLabel('context from Preview (zen)', { exact: true });
+    await webPoint.click();
+    await page.mouse.click(...(await at(260, 75)));
+    await page.getByText('No stable element at that point.').waitFor();
+    assert.equal(await webChip.count(), 0, 'a background miss never attaches a screenshot');
+    await page.mouse.click(...(await at(70, 70)));
+    await webChip.waitFor();
+    assert.equal(await pixel(70, 70), 'red', 'Point never clicks the page');
+    assert.match(await webChip.getAttribute('title'), /#1 div \(source unknown\)[\s\S]*selector #btn/);
+    await page.mouse.click(...(await at(80, 75)));
+    await untilAsync(async () => (await webChip.getAttribute('title')).includes('#2 div'), 'second streamed pick uses #2');
+    await webChip.getByText('saving…').waitFor({ state: 'detached' });
+    assert.equal(await webChip.locator('img').count(), 2, 'both shots are crops from the displayed frame');
+    const [r, g, b] = await webChip.locator('img').first().evaluate(async (image) => {
+      await image.decode();
+      const c = document.createElement('canvas');
+      const ctx = c.getContext('2d');
+      ctx.drawImage(image, 0, 0);
+      return [...ctx.getImageData(10, 10, 1, 1).data];
+    });
+    assert.ok(r > 200 && g < 60 && b < 60, 'the crop shows the red element the owner saw');
+    await untilAsync(async () => (await addr.getAttribute('title')) === 'zen test page', 'the loaded title reaches the Web panel');
+    await discuss.click();
+    assert.equal(await pageChip.getAttribute('title'), `Title: zen test page\nURL: ${pageUrl}`);
+    assert.equal(await webPoint.getAttribute('aria-pressed'), 'true', 'Discuss leaves Point armed');
+    assert.equal(await webChip.locator('img').count(), 2, 'the page chip does not replace Point pins');
+    await page.getByLabel('remove context from Web page', { exact: true }).click();
+    await composer.fill('Compare #1 with #2 in Web');
+    await page.getByRole('button', { name: 'send', exact: true }).click();
+    await until(() => prompts.at(-1)?.includes('Compare #1 with #2 in Web'), 'Web pins go with the chat prompt');
+    assert.ok(!prompts.at(-1).includes('<plugin name="Web page">'), 'the removed chip does not go with the prompt');
+    const webShot = prompts.at(-1).match(/\(attached ~\/inbox\/(\d{4}-\d{2}-\d{2}\/browser-\d+(?:-[a-z0-9]+)?\.png)\)/);
+    assert.ok(webShot, 'the Web crop is saved and attached');
+    const crop = readFileSync(path.join(HOME, 'inbox', webShot[1]));
+    assert.deepEqual([crop.readUInt32BE(16), crop.readUInt32BE(20)], [200, 100], 'element-sized crop, not a substitute screenshot');
+    await page.getByText('Streaming answer, done.').last().waitFor();
+
+    // A click on the canvas reaches the page with Point off.
+    await webPoint.click();
+    await page.mouse.click(...(await at(70, 70)));
+    await untilAsync(async () => (await pixel(70, 70)) === 'blue', 'a click reaches the page');
+    await untilAsync(async () => (await addr.getAttribute('title')) === 'clicked', 'the title follows');
+    // Typing, Backspace and a paste reach the focused field.
+    await page.mouse.click(...(await at(100, 170)));
+    await page.keyboard.type('hello zen');
+    await untilAsync(async () => reported.typed === 'hello zen', `typing reaches the page (got ${reported.typed})`);
+    await page.keyboard.press('Backspace');
+    await untilAsync(async () => reported.typed === 'hello ze', 'Backspace reaches the page');
+    await page.locator('.br-sink').evaluate((el) => {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', 'n pasted');
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await untilAsync(async () => reported.typed === 'hello zen pasted', `a paste reaches the page (got ${reported.typed})`);
+    // The wheel scrolls it.
+    await page.mouse.move(...(await at(400, 400)));
+    await page.mouse.wheel(0, 300);
+    await untilAsync(async () => Number(reported.scroll) >= 200, `the wheel scrolls the page (got ${reported.scroll})`);
+    await page.mouse.wheel(0, -1000);
+    await untilAsync(async () => reported.scroll === '0', 'and back to the top');
+    // Back and forward follow a link.
+    const back = page.getByRole('button', { name: 'Browser back' });
+    const forward = page.getByRole('button', { name: 'Browser forward' });
+    await page.mouse.click(...(await at(50, 232)));
+    await untilAsync(async () => (await addr.inputValue()) === `${pageUrl}second`, 'a link opens the next page');
+    await untilAsync(async () => back.isEnabled(), 'back is enabled');
+    await back.click();
+    await untilAsync(async () => (await addr.inputValue()) === pageUrl, 'back returns');
+    await untilAsync(async () => forward.isEnabled(), 'forward is enabled');
+    await forward.click();
+    await untilAsync(async () => (await addr.inputValue()) === `${pageUrl}second`, 'forward goes on');
+    await back.click();
+    await untilAsync(async () => (await addr.inputValue()) === pageUrl, 'and back again');
+    // Favorites and To read: add, persist to lists.json, show in the lists, remove.
+    const star = page.getByRole('button', { name: 'favorite', exact: true });
+    const read = page.getByRole('button', { name: /To read$/ });
+    await star.click();
+    await untilAsync(async () => lists().favorites.length === 1, 'a favorite is written');
+    assert.equal(lists().favorites[0].url, pageUrl);
+    assert.equal(lists().favorites[0].title, 'clicked', 'with the page title');
+    await untilAsync(async () => (await star.getAttribute('aria-pressed')) === 'true', 'the star shows it');
+    await read.click();
+    await untilAsync(async () => lists().toread.length === 1, 'a to-read item is written');
+    await untilAsync(async () => (await read.innerText()) === '✓ To read', 'the button shows it');
+    await page.getByRole('button', { name: 'lists', exact: true }).click();
+    const drop = page.getByRole('region', { name: 'favorites and to read' });
+    assert.equal(await drop.getByRole('list', { name: 'Favorites' }).getByRole('listitem').count(), 1);
+    assert.equal(await drop.getByRole('list', { name: 'To read' }).getByRole('listitem').count(), 1);
+    // It survives a reload (the lists are on the server).
+    await page.reload();
+    await openTab();
+    await addr.waitFor();
+    await untilAsync(async () => (await star.getAttribute('aria-pressed')) === 'true', 'the star is on after a reload');
+    await page.getByRole('button', { name: 'lists', exact: true }).click();
+    await page.getByRole('list', { name: 'To read' }).getByRole('button', { name: /^remove/ }).click();
+    await untilAsync(async () => lists().toread.length === 0, 'a read item is removed');
+    assert.equal(lists().favorites.length, 1, 'the favorite stays');
+    await page.getByRole('list', { name: 'Favorites' }).getByRole('button', { name: /^remove/ }).click();
+    await untilAsync(async () => lists().favorites.length === 0, 'a favorite is removed');
+    await page.keyboard.press('Escape');
+    // The routes: writes need the header, only web addresses go in.
+    const post = (body, headers = { 'x-zen-web': '1' }) => fetch(`${base}/api/browser/lists`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    assert.equal((await post({ list: 'toread', action: 'add', url: pageUrl }, {})).status, 403, 'writes need X-Zen-Web');
+    assert.equal((await post({ list: 'toread', action: 'add', url: 'javascript:alert(1)' })).status, 400, 'only web addresses');
+    assert.equal((await post({ list: 'bad', action: 'add', url: pageUrl })).status, 400);
+    // A sign-in popup (window.open) keeps its opener alive: it posts back to window.opener and
+    // closes, and the view returns to the opener.
+    const pageCount = async () => (await (await fetch(`http://127.0.0.1:${BR_CDP}/json/list`)).json()).filter((t) => t.type === 'page').length;
+    await page.mouse.click(...(await at(70, 320)));
+    await untilAsync(async () => reported.msg === 'signed-in', `the popup posts to its opener (got ${reported.msg})`);
+    await untilAsync(async () => (await pageCount()) === 1 && (await addr.inputValue()) === pageUrl, 'the popup closed and the view is back on the opener');
+    const before = await frames();
+    await page.mouse.click(...(await at(70, 70)));
+    await untilAsync(async () => (await frames()) > before, 'the opener streams again');
+    // One tab: a page opened by target=_blank takes the view, and the old one is closed.
+    await page.mouse.click(...(await at(50, 272)));
+    await untilAsync(async () => (await addr.inputValue()) === `${pageUrl}popup`, 'a popup takes the view');
+    await untilAsync(async () => (await (await fetch(`http://127.0.0.1:${BR_CDP}/json/list`)).json()).filter((t) => t.type === 'page').length === 1, 'the other pages are closed');
+    // The socket needs the page's own Origin, and DevTools stays out of Preview.
+    const upgrade = (headers) => new Promise((ok) => {
+      const r = http.request({ host: '127.0.0.1', port: PORT, path: '/browser/ws', headers: { Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Version': '13', ...headers } });
+      r.on('upgrade', (_res, s) => (s.destroy(), ok(101)));
+      r.on('response', (res) => ok(res.statusCode));
+      r.on('error', () => ok(0));
+      r.end();
+    });
+    assert.equal(await upgrade({ origin: base }), 101, 'the page itself connects');
+    assert.equal(await upgrade({ origin: 'http://evil.example' }), 403, "another site's page can't");
+    assert.equal(await upgrade({}), 403, 'and neither can something with no Origin');
+    assert.equal((await fetch(`${base}/preview/${BR_CDP}/`)).status, 400, 'Preview never shows the DevTools port');
+    await page.goto(`${base}/?s=s1`);
+    await openTab();
+    await addr.fill(pageUrl);
+    await addr.press('Enter');
+    await untilAsync(async () => (await pixel(70, 70)) === 'red', 'the page again');
+    if (shots) await page.screenshot({ path: `${shotDir}/browser-1300.png` });
+
+    // A phone: the tab opens from the chat's header, a tap clicks, a drag scrolls.
+    await page.getByRole('tab', { name: 'Files', exact: true }).click();
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+    const ph = await ctx.newPage();
+    try {
+      ph.setDefaultTimeout(8000);
+      await ph.goto(`${base}/?s=s1`);
+      await ph.getByRole('button', { name: 'Browser', exact: true }).click();
+      const pcanvas = ph.locator('canvas.br-canvas');
+      await untilAsync(async () => Number((await pcanvas.getAttribute('data-frames')) ?? 0) >= 1, 'the phone streams too');
+      const paddr = ph.getByLabel('browser address');
+      await paddr.fill(`127.0.0.1:${BR_PAGE}`);
+      await paddr.press('Enter');
+      await untilAsync(async () => (await paddr.inputValue()) === pageUrl, 'the phone navigates');
+      await untilAsync(async () => (await pixelOf(pcanvas, 70, 70)) === 'red', 'the phone shows the page');
+      // The page is sized to the phone's panel (the first frames may still be the desktop's size).
+      await untilAsync(async () => (await pcanvas.evaluate((c) => parseFloat(c.style.width) <= 390 && c.width === 2 * parseFloat(c.style.width))), 'the frame fits the phone');
+      const pb = await pcanvas.boundingBox();
+      const cw = await pcanvas.evaluate((c) => [c.width, c.height, c.style.width]);
+      assert.ok(pb.width <= 390 && cw[0] === 2 * Math.round(pb.width) && cw[1] > 300, `a phone-wide frame, as tall as the panel (got ${cw})`);
+      await ph.getByRole('button', { name: 'Discuss page', exact: true }).tap();
+      await ph.getByText('Page attached. Go back to the chat to write your comment.').waitFor();
+      await ph.getByRole('button', { name: 'Point', exact: true }).tap();
+      await ph.touchscreen.tap(pb.x + 70, pb.y + 70);
+      await ph.getByText('#1 div: back to the chat to write your comment').waitFor();
+      assert.equal(await pixelOf(pcanvas, 70, 70), 'red', 'Point intercepts a phone tap');
+      await ph.getByRole('button', { name: 'Back to the chat' }).click();
+      await ph.getByLabel('context from Web page', { exact: true }).waitFor();
+      await ph.getByLabel('remove context from Web page', { exact: true }).click();
+      await ph.getByLabel('context from Preview (zen)', { exact: true }).waitFor();
+      await ph.getByLabel('remove context from Preview (zen)').click();
+      await ph.getByRole('button', { name: 'Browser', exact: true }).click();
+      await untilAsync(async () => (await pixelOf(pcanvas, 70, 70).catch(() => '')) === 'red', 'the phone returns to the streamed page');
+      await ph.touchscreen.tap(pb.x + 70, pb.y + 70);
+      await untilAsync(async () => (await pixelOf(pcanvas, 70, 70)) === 'blue', 'a normal tap clicks');
+      await untilAsync(async () => reported.touch === 'native', 'the VM page receives a real touch contact');
+      const cdp = await ctx.newCDPSession(ph);
+      const touchAt = (type, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: pb.x + 200, y: pb.y + y }] });
+      await touchAt('touchStart', 500);
+      for (let y = 460; y >= 200; y -= 40) await touchAt('touchMove', y);
+      await touchAt('touchEnd', 200);
+      await untilAsync(async () => Number(reported.scroll) >= 150, `a drag scrolls the page (got ${reported.scroll})`);
+      assert.equal(await ph.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'no sideways scroll at 390px');
+      if (shots) await ph.screenshot({ path: `${shotDir}/browser-390.png` });
+      await ph.goto(`${base}/?s=s1&view=preview`);
+      await ph.getByRole('heading', { name: 'Browser' }).waitFor();
+      await ph.getByLabel('preview address').waitFor();
+      assert.equal(await ph.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'Local fits at 390px');
+      if (shots) await ph.screenshot({ path: `${shotDir}/browser-local-390.png` });
+    } finally {
+      await ctx.close();
+    }
+
+    // A Retina window resized while the page settles: the VM page ends at the panel's size every
+    // time (a detailed capture racing a viewport change used to put the previous size back).
+    const hi = await browser.newContext({ viewport: { width: 1300, height: 850 }, deviceScaleFactor: 2 });
+    try {
+      const hp = await hi.newPage();
+      await hp.goto(`${base}/?view=browser`);
+      await hp.locator('.br-canvas[data-frames]').waitFor();
+      const vmSize = async () => {
+        const { webSocketDebuggerUrl } = (await (await fetch(`http://127.0.0.1:${BR_CDP}/json/list`)).json()).find((t) => t.type === 'page');
+        const ws = new WebSocket(webSocketDebuggerUrl);
+        await new Promise((ok) => (ws.onopen = ok));
+        const got = await new Promise((ok) => {
+          ws.onmessage = (e) => ok(JSON.parse(e.data).result?.result?.value);
+          ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: 'innerWidth + "x" + innerHeight' } }));
+        });
+        ws.close();
+        return got;
+      };
+      const box = () => hp.locator('.br-box').evaluate((el) => `${el.clientWidth}x${el.clientHeight}`);
+      for (const [w, h] of [[700, 600], [1300, 850], [820, 640], [1200, 800], [700, 600]]) {
+        const from = hp.viewportSize();
+        for (let i = 1; i <= 6; i++) {
+          await hp.setViewportSize({ width: Math.round(from.width + ((w - from.width) * i) / 6), height: Math.round(from.height + ((h - from.height) * i) / 6) });
+          await hp.waitForTimeout(140);
+        }
+        await hp.waitForTimeout(900);
+        const want = await box();
+        await untilAsync(async () => (await vmSize()) === want, `the VM page follows a ${w}x${h} Retina window (want ${want}, got ${await vmSize()})`);
+        assert.equal(await hp.locator('.br-canvas').evaluate((el) => `${parseInt(el.style.width)}x${parseInt(el.style.height)}`), want, 'and the picture is drawn at the panel size');
+      }
+      // Scrolling and settling (motion frames, then a detailed capture) never change the drawn size:
+      // Chromium reports some Retina frames in device pixels, which used to flicker between zooms.
+      await hp.locator('.br-canvas').evaluate((c) => {
+        window.__sizes = new Set([c.style.width + 'x' + c.style.height]);
+        new MutationObserver(() => window.__sizes.add(c.style.width + 'x' + c.style.height)).observe(c, { attributes: true, attributeFilter: ['style'] });
+      });
+      const cb = await hp.locator('.br-canvas').boundingBox();
+      await hp.mouse.move(cb.x + 100, cb.y + 100);
+      for (let i = 0; i < 4; i++) {
+        await hp.mouse.wheel(0, i % 2 ? -300 : 300);
+        await hp.waitForTimeout(700);
+      }
+      const drawnAt = (await box()).split('x').map((n) => `${n}px`).join('x');
+      assert.deepEqual(await hp.evaluate(() => [...window.__sizes]), [drawnAt], 'the picture never changes zoom while it scrolls and settles');
+    } finally {
+      await hi.close();
+    }
   }
 
   // Settings › You edits USER.md through the kernel, in place; MEMORY.md is shown as read-only.
@@ -1841,6 +2204,11 @@ try {
   await page.locator('.me .icon[title="Settings"]').click();
   await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Plugins', exact: true }).click();
   await page.getByText(/Everything in the marketplace is installed and up to date|Each plugin says what it needs before anything is installed/).waitFor();
+  // A short window: the page scrolls, and the plugin list keeps its full height (it used to shrink and clip).
+  await page.setViewportSize({ width: 1300, height: 360 });
+  const fit = await page.locator('.sbody').evaluate((b) => ({ clipped: [...b.querySelectorAll('.rows')].some((r) => r.scrollHeight > r.clientHeight + 1), scrolls: b.scrollHeight > b.clientHeight }));
+  assert.deepEqual(fit, { clipped: false, scrolls: true }, 'Settings › Plugins scrolls instead of clipping its lists');
+  await page.setViewportSize({ width: 1300, height: 850 });
   assert.equal(await page.getByRole('button', { name: 'Update to 0.0.9', exact: true }).count(), 0, 'a stale catalog never offers a downgrade');
   const removeAll = installedPlugins.length;
   for (const p of [...installedPlugins]) {
@@ -1987,6 +2355,23 @@ try {
   await pop.getByRole('button', { name: 'Insert', exact: true }).click();
   await untilAsync(async () => (await mbox2.inputValue()).includes('uri="weather://city/Porto"'), 'a template is read with its arguments');
   assert.deepEqual(mcpLog.filter((l) => l.route === 'read').at(-1).body, { template: 'weather://city/{name}', arguments: { name: 'Porto' } });
+  // The version watch: nothing on a first visit; after a restart onto a new version, one notice; while
+  // main is ahead, an Update notice once per running version (it starts the upgrade).
+  const toast = page.locator('.toast');
+  assert.equal(await page.evaluate(() => localStorage.getItem('zen.version.seen')), 'aaa1111', 'the first visit only notes the version');
+  kernelVersion = { running: 'bbb2222', latest: 'ccc3333', behind: 2, available: true };
+  await page.reload();
+  await toast.getByText('zenbot updated to bbb2222').waitFor();
+  await toast.getByRole('button', { name: "What's new" }).click();
+  await page.getByRole('heading', { name: 'Updates' }).first().waitFor();
+  await page.reload();
+  await toast.getByText('zenbot update available: 2 new changes').waitFor();
+  await toast.getByRole('button', { name: 'Update', exact: true }).click();
+  await toast.getByText('Updating: zenbot restarts once no session is working').waitFor();
+  assert.equal(upgrades, 1, 'Update starts the upgrade');
+  await page.reload();
+  await page.waitForTimeout(800);
+  assert.equal(await toast.getByText(/update available/).count(), 0, 'told once per running version');
 
   assert.deepEqual(errors, []);
   console.log('zen e2e: all passed');
@@ -1994,4 +2379,6 @@ try {
   await browser.close();
   server.kill();
   kernel.close();
+  vmBrowser.kill();
+  testPage.close();
 }

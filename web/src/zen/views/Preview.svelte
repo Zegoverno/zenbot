@@ -1,9 +1,3 @@
-<script lang="ts" module>
-  import type { Pin } from '../preview.ts';
-  /** Pins per session, kept while the tab is closed: the chip shows them all until it is sent or removed. */
-  const pinned = new Map<string, { origin: string; pins: Pin[] }>();
-</script>
-
 <script lang="ts">
   // The Preview tab (side panel): a dev server on this host's own port, in a frame beside the chat,
   // at a screen size. With "Point" on, a click in the app pins that element: its source file and
@@ -18,17 +12,18 @@
   // named by app, each with restart and stop; no port to type (the address box stays as a fallback).
   // Keys (keys.svelte.ts, for the focused Preview panel): r reloads, s cycles the screen size, o
   // opens it in a tab, l goes to the address box, a opens the list of apps, p turns Point on.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { commands as registerCommands } from '../keys.svelte.ts';
-  import { app, notice } from '../app.svelte.ts';
-  import { files, upload, type DevServer } from '../api.ts';
-  import { chat, contexts, dropContext, keepContext } from '../plugins.svelte.ts';
-  import { pinsText, previewTarget, readPin, where } from '../preview.ts';
+  import { notice } from '../app.svelte.ts';
+  import { files, type DevServer } from '../api.ts';
+  import { addBrowserPin, savePinImage } from '../browser-pins.ts';
+  import { previewTarget, readPin, type Pin } from '../preview.ts';
+
+  let { onshare, active }: { onshare: (url: string) => void; active: boolean } = $props();
+
+  const vmUrl = (port: number) => `http://127.0.0.1:${port}` + (Number(target?.port) === port ? current.slice(`/preview/${port}`.length) : '/');
 
   const KEY = 'zen.preview.url';
-  /** The chip's key: unlike a plugin's title, never ends in a plugin's name. */
-  const NAME = 'Preview (zen)';
-  const MAX_PINS = 8;
   /** A screenshot on its way: a blank 1×1 PNG, so the chip shows it saving and sending waits. */
   const PENDING = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
   const SIZES = { fit: null, phone: [390, 844], tablet: [820, 1180], desktop: [1280, 800] } as const;
@@ -66,7 +61,8 @@
     }
     localStorage.setItem(KEY, target.port + route.slice(`/preview/${target.port}`.length));
   }
-  let requestedSrc = $state(last ? frameSrc : '');
+  // Capture the initial route; subsequent changes are all explicit above or below.
+  let requestedSrc = $state(untrack(() => frameSrc));
   function travel(step: number) {
     cursor += step;
     requestedSrc = routes[cursor];
@@ -111,12 +107,6 @@
   function show(t: URL, remember: string) {
     localStorage.setItem(KEY, remember);
     listOpen = false;
-    // Pins name the app they came from: another app starts again.
-    const sid = app.session;
-    if (sid && pinned.get(sid)?.origin !== `localhost:${t.port}` && contexts[sid]?.[NAME]) {
-      dropContext(sid, NAME);
-      pinned.delete(sid);
-    }
     routes = [];
     cursor = 0;
     target = t;
@@ -193,60 +183,38 @@
     post({ type: 'pick', on: point });
   }
 
-  /** Show a session's pins as its chip; a screenshot not yet saved shows as saving. */
-  function showPins(sid: string, origin: string, pins: Pin[]) {
-    const images = pins.filter((p) => p.image).map((p) => ({ mimeType: 'image/png', data: p.image!.split(',')[1], ...p.saved }));
-    keepContext(sid, NAME, pinsText(origin, pins), images);
-  }
-
   function addPin(pin: Pin) {
-    const sid = app.session;
-    if (!sid || !target) return notice('open a session to send what you point at');
-    const origin = label;
-    // A chip sent or removed starts the list again.
-    const entry = contexts[sid]?.[NAME] && pinned.get(sid)?.origin === origin ? pinned.get(sid)! : { origin, pins: [] };
-    if (entry.pins.length >= MAX_PINS) return notice(`${MAX_PINS} pins at most: send these first`);
-    // The screenshot is taken on this machine (server/shot.ts): nothing is uploaded from the
-    // browser, which some networks refuse. Until it's back the chip shows it saving; if it fails,
-    // the browser's own capture is uploaded instead.
+    if (!target) return;
+    // Keep the original Local flow: try the server screenshot, then the iframe's own capture.
     const own = pin.image;
     pin.image = own ?? PENDING;
-    entry.pins = [...entry.pins, pin];
-    pinned.set(sid, entry);
-    showPins(sid, origin, entry.pins);
-    const refresh = () => {
-      if (pinned.get(sid) === entry && entry.pins.includes(pin) && contexts[sid]?.[NAME]) showPins(sid, origin, entry.pins);
-    };
-    files
-      .previewShot({ url: pin.url, selector: pin.selector, width: pin.viewport.w, height: pin.viewport.h })
-      .then((r) => {
+    addBrowserPin(pin, label, async () => {
+      try {
+        const r = await files.previewShot({ url: pin.url, selector: pin.selector, width: pin.viewport.w, height: pin.viewport.h });
         pin.image = `data:image/png;base64,${r.data}`;
         pin.saved = { path: r.path };
-      })
-      .catch(async (e) => {
-        if (!own) return void ((pin.image = null), (pin.saved = undefined), notice(`no screenshot: ${(e as Error).message}`));
+      } catch (e) {
+        if (!own) {
+          pin.image = null;
+          notice(`no screenshot: ${(e as Error).message}`);
+          return;
+        }
         pin.image = own;
-        const bytes = Uint8Array.from(atob(own.split(',')[1]), (ch) => ch.charCodeAt(0));
-        await upload(new File([bytes as BlobPart], `preview-${Date.now()}.png`, { type: 'image/png' }), () => {}).done.then(
-          (r) => (pin.saved = { path: r.path }),
-          (err) => (pin.saved = { error: (err as Error).message }),
-        );
-      })
-      .then(refresh);
-    notice(`#${entry.pins.length} ${pin.tag}${pin.source ? ` · ${where(pin.source)}` : ''}: write your comment`, 3000);
-    chat.focus?.();
+        pin.saved = { path: (await savePinImage(own, `preview-${Date.now()}.png`)).path };
+      }
+    });
   }
 
   const SIZE_ORDER = Object.keys(SIZES) as Size[];
   let addr = $state<HTMLInputElement>();
-  registerCommands('preview', () => [
+  registerCommands('preview', () => active ? [
     { id: 'preview-reload', title: 'Reload', icon: 'reload', key: 'r', ring: 0, enabled: () => !!target, run: reload },
     { id: 'preview-size', title: 'Screen size', icon: 'size', key: 's', ring: 1, run: () => { size = SIZE_ORDER[(SIZE_ORDER.indexOf(size) + 1) % SIZE_ORDER.length]; notice(`Screen size: ${size}`, 2000); } },
     { id: 'preview-tab', title: 'Open in a tab', icon: 'external', key: 'o', ring: 2, enabled: () => !!target, run: () => window.open(current, '_blank', 'noopener,noreferrer') },
     { id: 'preview-address', title: 'Change address', icon: 'search', key: 'l', ring: 3, run: () => { addr?.focus(); addr?.select(); } },
     { id: 'preview-apps', title: 'Apps on this machine', icon: 'preview', key: 'a', ring: 4, run: openList },
     { id: 'preview-point', title: point ? 'Stop pointing' : 'Point at an element', icon: 'hand', key: 'p', enabled: () => linked, run: togglePoint },
-  ]);
+  ] : []);
 
   onMount(() => {
     void refresh();
@@ -258,7 +226,7 @@
       if (d.type === 'ready') linked = true;
       else if (d.type === 'location') observed(d.replace === true);
       else if (d.type === 'pick') point = d.on === true;
-      else if (point) {
+      else if (active && point) {
         // Only while the owner is pointing: the app can't send pins (or files) on its own.
         const pin = readPin(d);
         if (pin) addPin(pin);
@@ -282,6 +250,7 @@
             <span class="pv-name">{s.name}</span><span class="dim pv-port">:{s.port}</span>
             <span class="dim pv-cmd">{busy[s.port] ?? s.command}</span>
           </button>
+          <button type="button" class="dim pv-act" onclick={() => onshare(vmUrl(s.port))} disabled={!!busy[s.port]} title="Open in Web (shared with the agent)" aria-label="Open {s.name} in Web">Web ↗</button>
           <button type="button" class="dim pv-act" onclick={() => restartApp(s)} disabled={!!busy[s.port]} title="restart" aria-label="restart {s.name}">↻</button>
           <button type="button" class="dim pv-act" onclick={() => stopApp(s)} disabled={!!busy[s.port]} title="stop" aria-label="stop {s.name}">✕</button>
         </li>
@@ -308,7 +277,7 @@
       <option value="desktop">Desktop</option>
     </select>
     <button type="button" class="pv-point" class:on={point} onclick={togglePoint} disabled={!linked} aria-pressed={point} title={linked ? 'click an element in the app to pin it' : 'waiting for the page'}>Point</button>
-    {#if target}<a class="dim" href={current} target="_blank" rel="noopener noreferrer" title="open in a tab">↗</a>{/if}
+    {#if target}<button type="button" class="dim pv-share" onclick={() => { if (target) onshare(vmUrl(Number(target.port))); }} title="Open in Web (shared with the agent)" aria-label="Open current address in Web">Web ↗</button><a class="dim" href={current} target="_blank" rel="noopener noreferrer" title="open in a tab">↗</a>{/if}
   </form>
   {#if target && loadedOnce && !linked}
     <p class="pv-hint dim">Point works on the app's pages (HTML). A blank or broken page? Start the dev server with the base <code>/preview/{target.port}/</code> (Vite: <code>--base /preview/{target.port}/</code>).</p>
@@ -342,6 +311,8 @@
   .pv { height: 100%; display: flex; flex-direction: column; min-height: 0; }
   .pv-bar { display: flex; gap: 6px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--faint); flex: none; font-size: 13px; }
   .pv-addr { flex: 1; min-width: 6em; font: inherit; font-family: var(--mono); font-size: 12.5px; padding: 3px 8px; border: 1px solid var(--faint); border-radius: 6px; background: var(--paper); color: var(--ink); }
+  .pv-share { white-space: nowrap; }
+  @media (max-width: 600px) { .pv-bar { flex-wrap: wrap; } }
   .pv-bar select { font: inherit; background: var(--paper); color: var(--ink); border: 1px solid var(--faint); border-radius: 6px; padding: 2px 4px; }
   .pv-point { padding: 2px 10px; border-radius: 6px; border: 1px solid var(--faint); color: var(--dim); }
   .pv-point.on { color: var(--paper); background: var(--accent); border-color: var(--accent); }

@@ -414,6 +414,8 @@
   .snav button:hover { color: var(--ink); background: var(--soft); }
   .snav button.on { color: var(--ink); background: var(--soft); font-weight: 600; }
   .sbody { overflow: auto; padding: 0 6px 100px; display: flex; flex-direction: column; gap: 14px; }
+  /* Children keep their height so the page scrolls; a clipped list (.rows) would otherwise shrink to fit. */
+  .sbody > * { flex-shrink: 0; }
   h3 { margin: 6px 0 0; font-family: var(--serif); font-size: 22px; font-weight: 600; }
   h4 { margin: 8px 0 -4px; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); font-weight: 650; }
   .lead { margin: -6px 0 0; color: var(--dim); font-size: 13.5px; }
