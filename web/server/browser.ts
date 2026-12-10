@@ -302,6 +302,8 @@ class Hub {
   private stateTimer: ReturnType<typeof setTimeout> | undefined;
   private titles: ReturnType<typeof setInterval> | undefined;
   private applied = '';
+  /** The CSS size and device scale the page was last given, to read frame sizes by. */
+  private sized: { w: number; h: number; dsf: number } | null = null;
   private ready = false;
   private shownStatus = '';
   private port: number;
@@ -558,7 +560,8 @@ class Hub {
     this.pointEpoch++;
     try {
       const density = Math.min(v.dpr, Math.sqrt(1920 * 1080 / (v.w * v.h)));
-      await cdp.send('Emulation.setDeviceMetricsOverride', { width: v.w, height: v.h, deviceScaleFactor: Math.max(1, density), mobile: false }, sid);
+      this.sized = { w: v.w, h: v.h, dsf: Math.max(1, density) };
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: v.w, height: v.h, deviceScaleFactor: this.sized.dsf, mobile: false }, sid);
       await cdp.send('Page.stopScreencast', {}, sid).catch(() => {});
       // Keep the CSS viewport unchanged; limit encoded pixels rather than enlarging low-res frames.
       const scale = Math.min(v.dpr, 2, Math.sqrt(1920 * 1080 / (v.w * v.h)));
@@ -569,12 +572,22 @@ class Hub {
   private onFrame(p: any, sid?: string) {
     if (sid !== this.session || !this.cdp) return;
     void this.cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }, sid).catch(() => {});
-    const m = p.metadata ?? {};
+    const m = { ...(p.metadata ?? {}) };
+    // On a high-density view a capture makes Chromium send a full-resolution frame whose size is in
+    // device pixels, then the last motion frame again. Drawn as is, the first doubled the zoom, and
+    // the repeat looked like new motion and asked for another capture: a loop that flickered for as
+    // long as the page was open. Read the size in CSS pixels and take the frame as a detailed one.
+    const z = this.sized;
+    const detailed = !!z && z.dsf > 1 && Math.abs(m.deviceWidth - z.w * z.dsf) <= 1 && Math.abs(m.deviceHeight - z.h * z.dsf) <= 1;
+    if (detailed) {
+      m.deviceWidth = z.w;
+      m.deviceHeight = z.h; // the scroll offsets are already CSS pixels
+    }
     // A screenshot or compositor heartbeat can produce the same motion frame again.
     // Keep the sharper picture rather than replacing it with identical low-res pixels.
     const meta = JSON.stringify([m.deviceWidth, m.deviceHeight, m.offsetTop, m.pageScaleFactor, m.scrollOffsetX, m.scrollOffsetY]);
     if (this.last && this.motion?.sid === sid && this.motion?.epoch === this.pointEpoch && this.motion.meta === meta && this.motion.data === p.data) return;
-    this.motion = { data: p.data, meta, epoch: this.pointEpoch, sid: sid! };
+    if (!detailed) this.motion = { data: p.data, meta, epoch: this.pointEpoch, sid: sid! };
     const n = ++this.seq;
     const header = Buffer.from(JSON.stringify({ n, w: m.deviceWidth, h: m.deviceHeight, top: m.offsetTop, sx: m.scrollOffsetX, sy: m.scrollOffsetY }));
     const len = Buffer.alloc(4);
@@ -582,6 +595,7 @@ class Hub {
     const message = Buffer.concat([len, header, Buffer.from(p.data, 'base64')]);
     this.last = { seq: n, message, epoch: this.pointEpoch, sid: sid!, w: m.deviceWidth, h: m.deviceHeight, top: m.offsetTop, scale: m.pageScaleFactor, sx: m.scrollOffsetX, sy: m.scrollOffsetY };
     for (const c of this.clients) this.push(c);
+    if (detailed) return; // already sharp: no capture needed
     clearTimeout(this.settleTimer);
     const f = this.last;
     if (f.w * f.h <= 1920 * 1080 && f.scale === 1 && f.top === 0) {
@@ -594,7 +608,12 @@ class Hub {
     const current = () => this.clients.size && this.last === f && this.session === f.sid && this.pointEpoch === f.epoch;
     if (!current() || !this.cdp) return;
     try {
-      const { data } = await this.cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 94, captureBeyondViewport: false }, f.sid);
+      // Chromium puts back the viewport a capture started with when it ends (seen with Retina sizes),
+      // so a panel resized meanwhile would leave the page at its old size: size it again.
+      const sized = this.applied;
+      const shot = this.cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 94, captureBeyondViewport: false }, f.sid);
+      void shot.finally(() => { if (this.applied !== sized) void this.applyView(true); }).catch(() => {});
+      const { data } = await shot;
       if (!current() || typeof data !== 'string' || data.length > 2_000_000) return;
       const n = ++this.seq;
       const head = Buffer.from(JSON.stringify({ n, w: f.w, h: f.h }));
