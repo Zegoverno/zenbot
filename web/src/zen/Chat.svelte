@@ -21,6 +21,7 @@
   import { onMount, tick } from 'svelte';
   import { zen, files, commands, upload, short, readOnly, AGENT_NAME, pluginApi, type Command, type Message, type Outcome, type QueuedPrompt, type SessionDetail, type ZenEvent } from './api.ts';
   import McpAppCard from './McpAppCard.svelte';
+  import McpGauge from './McpGauge.svelte';
   import { chat, contexts, contextSaving, dropContext, plugins, resultText, showPanel, takeContext, toolArgs, uiOf } from './plugins.svelte.ts';
   import { app, board as toBoard, openSession, sessionStarted, openFile, openDir, pickTab, openTab, settings, notice, typing, tilde, closeChat, goBack, openSub, showFile } from './app.svelte.ts';
   import { commands as registerCommands, cursorRow, focused, moveCursor, pressCursor } from './keys.svelte.ts';
@@ -89,6 +90,10 @@
   /** When each tool call of the turn started (ms into the turn), by call id. */
   let stepAt = $state<Record<string, number>>({});
   let liveOpen = $state(false);
+  /** The progress and task state of the MCP tool calls running now (live events; see McpGauge). */
+  let gauges = $state<M.Gauge[]>([]);
+  /** The running tool calls' names, by call id, to find the gauge a finished call leaves. */
+  const callNames: Record<string, string> = {};
   let hOpen = $state<Record<string, boolean>>({});
 
   // ---- the connection ----
@@ -376,6 +381,7 @@
     turnTokens = 0;
     toolSince = null;
     stepAt = {};
+    gauges = [];
   }
 
   function resetStream() {
@@ -466,14 +472,23 @@
         status = 'Working';
         toolSince = Date.now();
         stepAt[e.call_id] = Date.now() - turnStarted;
+        callNames[e.call_id] = e.name;
         const path = typeof e.args?.path === 'string' ? e.args.path : null;
         const b = base(e.name);
         if (path && (b === 'read' || b === 'write' || b === 'edit')) lastFile = path;
         break;
       }
-      case 'tool_end':
+      case 'tool_end': {
         status = 'Working';
         toolSince = null;
+        const done = callNames[e.call_id];
+        delete callNames[e.call_id];
+        if (done) gauges = gauges.filter((g) => !M.gaugeOf(g, done));
+        break;
+      }
+      case 'mcp_progress':
+      case 'mcp_task':
+        if (busy) gauges = M.gaugeAfter(gauges, e);
         break;
       case 'resync':
         line(`missed ${e.skipped} updates from zenbot (the page fell behind)`, 'warn');
@@ -497,6 +512,7 @@
 
   function end(error: string | null, turn: Parameters<typeof M.recordTotal>[0], next: boolean) {
     toolSince = null;
+    gauges = [];
     if (aborting) {
       if (stream.trim()) push({ k: 'md', text: stream });
       line('interrupted', 'warn');
@@ -1591,6 +1607,7 @@
               {/if}
               <span class="lm">{liveSteps.length} step{liveSteps.length === 1 ? '' : 's'}{#if subs.length}<span class="wide">{" · "}{subs.length} subagent{subs.length === 1 ? '' : 's'}</span>{/if} · {clock(now - turnStarted)} {liveOpen ? '▾' : '▸'}</span>
             </button>
+            {#each gauges as g (g.server + g.tool)}<McpGauge {g} />{/each}
             {#if liveOpen}
               <div class="lbody">
                 <ol class="slist">
