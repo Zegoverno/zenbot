@@ -24,6 +24,7 @@
   import McpGauge from './McpGauge.svelte';
   import McpPending from './McpPending.svelte';
   import McpPicker from './McpPicker.svelte';
+  import ToolsPicker from './ToolsPicker.svelte';
   import { chat, contexts, contextSaving, dropContext, plugins, resultText, showPanel, takeContext, toolArgs, uiOf } from './plugins.svelte.ts';
   import { app, board as toBoard, openSession, sessionStarted, openFile, openDir, pickTab, openTab, settings, notice, typing, tilde, closeChat, goBack, openSub, showFile } from './app.svelte.ts';
   import { commands as registerCommands, cursorRow, focused, moveCursor, pressCursor } from './keys.svelte.ts';
@@ -124,6 +125,9 @@
   let rate = $state<{ outcome: string; note: string } | null>(null);
   let rateEl = $state<HTMLElement>();
   let pop = $state<'model' | 'effort' | null>(null);
+  /** Bumped when another client (or `/tools`) changes this session's MCP selection: the tools button asks again. */
+  let toolsRev = $state(0);
+  let toolsPicker = $state<ToolsPicker | undefined>();
   let moreModels = $state(false);
 
   // ---- the composer ----
@@ -488,6 +492,9 @@
         if (done) gauges = gauges.filter((g) => !M.gaugeOf(g, done));
         break;
       }
+      case 'mcp_tools':
+        toolsRev++;
+        break;
       case 'mcp_progress':
       case 'mcp_task':
         if (busy) gauges = M.gaugeAfter(gauges, e);
@@ -723,6 +730,11 @@
           return location.reload();
         case 'help':
           return help();
+        case 'tools':
+          if (needSession()) return;
+          // No argument: the dropdown (the list as text when there is nothing to choose); otherwise the shared command.
+          if (!arg && toolsPicker?.show()) return;
+          return await kernel('tools', arg, sid);
         case 'mcp':
           if (arg.startsWith('login')) return await mcpLogin(arg.split(/\s+/)[1]);
           return await kernel('mcp', arg);
@@ -745,13 +757,15 @@
   }
 
   /** A kernel command's answer, in the transcript (never sent to the agent). */
-  async function kernel(name: string, arg: string) {
+  async function kernel(name: string, arg: string, session: string | null = null) {
     const head = `/${name}${arg ? ' ' + arg : ''}`;
     push({ k: 'mono', text: '…', title: head });
     const e = entries[entries.length - 1] as Extract<M.Entry, { k: 'mono' }>;
     try {
-      const r = await commands.run(name, arg ? arg.split(/\s+/) : []);
+      const r = await commands.run(name, arg ? arg.split(/\s+/) : [], session);
       e.text = M.clean(r.output);
+      // A session command changes what other views show (the tools button).
+      if (session) toolsRev++;
     } catch (err) {
       e.text = String((err as Error).message ?? err);
     }
@@ -1734,7 +1748,8 @@
         {#if !ro}
           <input bind:this={filePick} type="file" multiple hidden onchange={(e) => { attach((e.currentTarget as HTMLInputElement).files); (e.currentTarget as HTMLInputElement).value = ''; }} />
           <button class="icon" title="Attach a file (or paste, or drop it here)" aria-label="attach files" onclick={() => filePick?.click()}>{@render ico('clip')}</button>
-          <McpPicker onInsert={insertText} disabled={creating} />
+          <McpPicker onInsert={insertText} disabled={creating} session={sid} />
+          <ToolsPicker bind:this={toolsPicker} session={sid} rev={toolsRev} disabled={creating} />
         {/if}
         <div class="menu-wrap">
           <button class="mode" class:open={pop === 'model'} aria-haspopup="menu" aria-expanded={pop === 'model'} title="Model" disabled={ro}

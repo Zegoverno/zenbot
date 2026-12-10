@@ -157,6 +157,7 @@ export type ZenEvent =
   | { type: 'questions'; questions: { question: string; options: string[] }[] }
   | { type: 'mcp_progress'; server: string; tool: string; progress: number; total?: number; message?: string }
   | { type: 'mcp_task'; server: string; tool: string; task_id: string; status: string; message?: string }
+  | { type: 'mcp_tools' }
   | { type: 'mcp_elicitation_complete'; server: string; elicitation_id: string }
   | { type: 'error'; error: string }
   | { type: 'resync'; skipped: number; busy: boolean };
@@ -268,14 +269,23 @@ export interface CatalogServer { name: string; error: string | null; problems?: 
 /** A pending request from a connector, waiting for the owner (kernel mcp_interaction.rs). A `url` one carries the address to visit. */
 export interface McpPending { id: string; session: string; server: string; message: string; schema: Record<string, unknown>; mode: 'form' | 'url'; url?: string | null; created_at: string; expires_at: string }
 
+/** One tool in a session's MCP selection: `global` is what Settings → Connectors says, `on` what this session has. */
+export interface SessionTool { name: string; title?: string | null; global: boolean; on: boolean }
+export interface SessionServer { name: string; kind: 'connector' | 'own' | 'plugin'; on: boolean; error: string | null; tools: SessionTool[]; tools_on: number }
+export interface SessionTools { session: string; servers: SessionServer[]; off: { servers: string[]; tools: Record<string, string[]> }; tools_on: number; tools_total: number }
+
 export const mcpApi = {
-  catalog: () => call<{ servers: CatalogServer[] }>('GET', '/api/zen/mcp/catalog'),
-  prompt: (name: string, prompt: string, args: Record<string, string>) =>
-    call<{ description?: string | null; text: string }>('POST', `/api/zen/mcp/servers/${enc(name)}/prompts/get`, { name: prompt, arguments: args }),
-  readResource: (name: string, b: { uri: string } | { template: string; arguments: Record<string, string> }) =>
-    call<{ uri: string; text: string }>('POST', `/api/zen/mcp/servers/${enc(name)}/resources/read`, b),
-  complete: (name: string, ref: { type: 'ref/prompt'; name: string } | { type: 'ref/resource'; uri: string }, argument: { name: string; value: string }, context: Record<string, string>) =>
-    call<{ supported: boolean; values: string[]; total: number | null; has_more: boolean }>('POST', `/api/zen/mcp/servers/${enc(name)}/complete`, { ref, argument, context }),
+  /** With a session, the connectors it turned off aren't offered (and a prompt or resource from one is refused). */
+  catalog: (session?: string | null) => call<{ servers: CatalogServer[] }>('GET', `/api/zen/mcp/catalog${session ? `?session=${enc(session)}` : ''}`),
+  prompt: (name: string, prompt: string, args: Record<string, string>, session?: string | null) =>
+    call<{ description?: string | null; text: string }>('POST', `/api/zen/mcp/servers/${enc(name)}/prompts/get`, { name: prompt, arguments: args, ...(session ? { session } : {}) }),
+  readResource: (name: string, b: { uri: string } | { template: string; arguments: Record<string, string> }, session?: string | null) =>
+    call<{ uri: string; text: string }>('POST', `/api/zen/mcp/servers/${enc(name)}/resources/read`, { ...b, ...(session ? { session } : {}) }),
+  complete: (name: string, ref: { type: 'ref/prompt'; name: string } | { type: 'ref/resource'; uri: string }, argument: { name: string; value: string }, context: Record<string, string>, session?: string | null) =>
+    call<{ supported: boolean; values: string[]; total: number | null; has_more: boolean }>('POST', `/api/zen/mcp/servers/${enc(name)}/complete`, { ref, argument, context, ...(session ? { session } : {}) }),
+  /** This session's own MCP selection: what it turned off, never more than Settings leaves on. */
+  sessionTools: (session: string) => call<SessionTools>('GET', `/api/zen/sessions/${enc(session)}/mcp`),
+  setSessionTool: (session: string, b: { server: string; tool?: string; on: boolean } | { reset: true }) => call<SessionTools>('PUT', `/api/zen/sessions/${enc(session)}/mcp`, b),
   approveSkill: (name: string, uri: string, approved: boolean, set?: string | null) =>
     call<{ approval: string }>('PUT', `/api/zen/mcp/servers/${enc(name)}/skills/approval`, { uri, approved, ...(set ? { set } : {}) }),
   pending: () => call<{ requests: McpPending[] }>('GET', '/api/zen/mcp/pending'),
@@ -394,7 +404,7 @@ export const commands = {
     const r = await call<{ commands: Command[] }>('GET', '/api/commands');
     return { commands: r.commands.map((c) => ({ ...c, args: c.args ?? '', help: c.help ?? c.description ?? '' })) };
   },
-  run: (name: string, args: string[] = []) => call<{ output: string; ok: boolean }>('POST', '/api/command', { name, args }),
+  run: (name: string, args: string[] = [], session?: string | null) => call<{ output: string; ok: boolean }>('POST', '/api/command', { name, args, ...(session ? { session } : {}) }),
 };
 
 /** "3m", "2h", "5d" since an ISO time. */

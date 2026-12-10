@@ -73,6 +73,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Model { model, session } => shared(&c, json, &format!("model {}", model.unwrap_or_default()), session.as_deref()).await?,
         Cmd::Effort { level, session } => shared(&c, json, &format!("effort {}", level.unwrap_or_default()), session.as_deref()).await?,
+        Cmd::Tools { words, session } => shared(&c, json, &format!("tools {}", words.join(" ")), Some(&session)).await?,
         Cmd::Rename { title, session } => shared(&c, json, &format!("rename {}", title.join(" ")), Some(&session)).await?,
         Cmd::Archive { outcome, note, session } => shared(&c, json, &format!("archive {} {}", outcome.unwrap_or_default(), note.join(" ")), Some(&session)).await?,
         Cmd::Steer { message, session } => shared(&c, json, &format!("steer {}", message.join(" ")), Some(&session)).await?,

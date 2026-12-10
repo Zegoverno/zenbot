@@ -317,6 +317,7 @@ async fn serve() -> Result<()> {
         .route("/agents/{name}", get(get_agent).put(update_agent).delete(delete_agent))
         .route("/sessions/{id}", get(get_session).patch(update_session))
         .route("/sessions/{id}/ws", get(session_ws))
+        .route("/sessions/{id}/mcp", get(mcp::api_session_tools).put(mcp::api_session_tools_set))
         .route("/suggestions", get(assist::stats))
         .route("/memory", get(list_memory))
         .route("/brain", axum::routing::post(brain_action))

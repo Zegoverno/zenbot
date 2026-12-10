@@ -679,7 +679,8 @@ async fn begin_queued(app: &AppState, id: Uuid, text: String, origin: Origin, qu
         };
         let (history, summary) = compile::history(&blocks);
         let today = chrono::Local::now().format("%Y-%m-%d (%A)").to_string();
-        let turn_context = compile::turn_context(&blocks, &today);
+        let mcp = crate::mcp::session_selection(&app.db, id).await?;
+        let turn_context = compile::turn_context(&blocks, &today, &mcp);
         let sent = measure::record(&envelope, &history, &summary, &text, &turn_context, resume.is_some(), new_envelope);
         let cache_break = measure::break_at_start(prev.as_ref(), &model, &envelope.hash, &sent);
         // An abort or the watchdog may have ended the turn while it was being prepared: then
