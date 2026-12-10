@@ -2048,6 +2048,54 @@ try {
     } finally {
       await ctx.close();
     }
+
+    // A Retina window resized while the page settles: the VM page ends at the panel's size every
+    // time (a detailed capture racing a viewport change used to put the previous size back).
+    const hi = await browser.newContext({ viewport: { width: 1300, height: 850 }, deviceScaleFactor: 2 });
+    try {
+      const hp = await hi.newPage();
+      await hp.goto(`${base}/?view=browser`);
+      await hp.locator('.br-canvas[data-frames]').waitFor();
+      const vmSize = async () => {
+        const { webSocketDebuggerUrl } = (await (await fetch(`http://127.0.0.1:${BR_CDP}/json/list`)).json()).find((t) => t.type === 'page');
+        const ws = new WebSocket(webSocketDebuggerUrl);
+        await new Promise((ok) => (ws.onopen = ok));
+        const got = await new Promise((ok) => {
+          ws.onmessage = (e) => ok(JSON.parse(e.data).result?.result?.value);
+          ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: 'innerWidth + "x" + innerHeight' } }));
+        });
+        ws.close();
+        return got;
+      };
+      const box = () => hp.locator('.br-box').evaluate((el) => `${el.clientWidth}x${el.clientHeight}`);
+      for (const [w, h] of [[700, 600], [1300, 850], [820, 640], [1200, 800], [700, 600]]) {
+        const from = hp.viewportSize();
+        for (let i = 1; i <= 6; i++) {
+          await hp.setViewportSize({ width: Math.round(from.width + ((w - from.width) * i) / 6), height: Math.round(from.height + ((h - from.height) * i) / 6) });
+          await hp.waitForTimeout(140);
+        }
+        await hp.waitForTimeout(900);
+        const want = await box();
+        await untilAsync(async () => (await vmSize()) === want, `the VM page follows a ${w}x${h} Retina window (want ${want}, got ${await vmSize()})`);
+        assert.equal(await hp.locator('.br-canvas').evaluate((el) => `${parseInt(el.style.width)}x${parseInt(el.style.height)}`), want, 'and the picture is drawn at the panel size');
+      }
+      // Scrolling and settling (motion frames, then a detailed capture) never change the drawn size:
+      // Chromium reports some Retina frames in device pixels, which used to flicker between zooms.
+      await hp.locator('.br-canvas').evaluate((c) => {
+        window.__sizes = new Set([c.style.width + 'x' + c.style.height]);
+        new MutationObserver(() => window.__sizes.add(c.style.width + 'x' + c.style.height)).observe(c, { attributes: true, attributeFilter: ['style'] });
+      });
+      const cb = await hp.locator('.br-canvas').boundingBox();
+      await hp.mouse.move(cb.x + 100, cb.y + 100);
+      for (let i = 0; i < 4; i++) {
+        await hp.mouse.wheel(0, i % 2 ? -300 : 300);
+        await hp.waitForTimeout(700);
+      }
+      const drawnAt = (await box()).split('x').map((n) => `${n}px`).join('x');
+      assert.deepEqual(await hp.evaluate(() => [...window.__sizes]), [drawnAt], 'the picture never changes zoom while it scrolls and settles');
+    } finally {
+      await hi.close();
+    }
   }
 
   // Settings › You edits USER.md through the kernel, in place; MEMORY.md is shown as read-only.
