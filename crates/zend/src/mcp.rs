@@ -35,6 +35,10 @@
 //! call and the next one starts a new session; a tool list is followed for at most 100 pages
 //! (rmcp's page cap; the old client also refused a repeated cursor, rmcp leaves that to the cap).
 //!
+//! Progress, cancellation, tasks, URL elicitation and subscriptions are `runtime.rs` (its header
+//! says how); this file gives it the connection's `Hub` (in `Shared`), the call's clock (`SINK`,
+//! set by `guarded`, whose idle `timeout` progress restarts) and the notifications' callbacks.
+//!
 //! Resources and prompts appear as reserved `zen_` operations through the same three wrappers;
 //! server tools may not use that prefix (such a tool is left out). Structured JSON and validated
 //! images survive tool results. Named calls connect only their server; discovery has a
@@ -63,8 +67,8 @@ use reqwest13::header::{HeaderName, HeaderValue};
 #[allow(deprecated)] // sampling is deprecated in 2026-07-28; plugins with `ai` still use it
 use rmcp::model::{CreateMessageRequestMethod, CreateMessageRequestParams, CreateMessageResult};
 use rmcp::model::{
-    ClientCapabilities, ClientConfig, ClientJsonRpcMessage, ElicitRequestParams, ElicitResult, ElicitationCapability, ErrorData as McpError, FormElicitationCapability, Implementation,
-    ProtocolVersion, SamplingCapability,
+    ClientCapabilities, ClientConfig, ClientJsonRpcMessage, CustomNotification, ElicitRequestParams, ElicitResult, ElicitationCapability, ErrorData as McpError, ExtensionCapabilities, FormElicitationCapability,
+    Implementation, JsonObject, ProgressNotificationParam, ProtocolVersion, ResourceUpdatedNotificationParam, SamplingCapability, UrlElicitationCapability, TASKS_EXTENSION_ID,
 };
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt, NotificationContext, RequestContext, RunningService, ServiceError};
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -84,6 +88,7 @@ use crate::tools;
 mod auth;
 mod connectors;
 mod login;
+mod runtime;
 
 pub(crate) use connectors::{api_add, api_call, api_detail, api_list, api_remove, api_resource, api_set_tool};
 pub(crate) use login::{finish as login_finish, start as login_start};
@@ -263,6 +268,8 @@ struct Shared {
     /// Set when a remote answer went over `MAX_MESSAGE`: rmcp reports that only as a closed
     /// transport, so the call's error names the size from this.
     oversize: AtomicBool,
+    /// Progress, tasks, addresses and subscriptions (runtime.rs).
+    hub: runtime::Hub,
 }
 
 /// zenbot as an MCP client: what it offers a server and how it answers what the server asks.
@@ -286,29 +293,29 @@ impl Client {
 
 #[allow(deprecated)] // sampling is deprecated in 2026-07-28; plugins with `ai` still use it
 impl ClientHandler for Client {
-    /// What zenbot offers a server: forms (elicitation) to all, sampling only to a plugin with `ai`.
+    /// What zenbot offers a server: forms and addresses (elicitation) and tasks to all, sampling
+    /// only to a plugin with `ai`.
     fn get_info(&self) -> ClientConfig {
         let mut capabilities = ClientCapabilities::default();
-        capabilities.elicitation = Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
+        capabilities.elicitation = Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()).with_url(UrlElicitationCapability::new()));
+        capabilities.extensions = Some(ExtensionCapabilities::from([(TASKS_EXTENSION_ID.to_string(), JsonObject::new())]));
         if self.sampling.is_some() {
             capabilities.sampling = Some(SamplingCapability::default());
         }
         ClientConfig::new(capabilities, Implementation::new("zenbot", env!("CARGO_PKG_VERSION"))).with_protocol_version(ProtocolVersion::V_2025_11_25)
     }
 
-    /// A form (the legacy request, or an MRTR `input_required` round): the owner answers it with
-    /// `zen mcp-respond` (mcp_interaction.rs). Anything else (URL mode, no call to attach it to,
-    /// a refusing session) is cancelled.
+    /// A form or an address (the legacy request; an MRTR round goes through `runtime::fulfil`): the
+    /// owner answers it with `zen mcp-respond` (mcp_interaction.rs). Anything else (no call to
+    /// attach it to, a refusing session, an address that isn't safe to show) is cancelled.
     async fn create_elicitation(&self, request: ElicitRequestParams, context: RequestContext<RoleClient>) -> Result<ElicitResult, McpError> {
         let Some(call) = self.interactive() else {
             return Err(McpError::invalid_request("elicitation requires one unambiguous active owner tool call", None));
         };
         let params = serde_json::to_value(&request).map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let id = serde_json::to_value(&context.id).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        let _ = call.pause.send(None);
-        let reply = crate::mcp_interaction::elicit(&call.app, call.session, &self.server, &id, &params).await.unwrap_or_else(|_| json!({"action":"cancel"}));
-        let _ = call.pause.send(Some(Instant::now() + self.timeout));
-        serde_json::from_value(reply).map_err(|e| McpError::internal_error(e.to_string(), None))
+        runtime::note_address(&self.shared.hub, Some(&call), &params);
+        runtime::elicit_owner(&call, &self.server, self.timeout, id, params).await
     }
 
     async fn create_message(&self, params: CreateMessageRequestParams, _context: RequestContext<RoleClient>) -> Result<CreateMessageResult, McpError> {
@@ -319,7 +326,32 @@ impl ClientHandler for Client {
     }
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
-        self.shared.stale.store(true, Ordering::SeqCst);
+        runtime::note(&self.shared, runtime::Note::Tools);
+    }
+
+    async fn on_prompt_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        runtime::note(&self.shared, runtime::Note::Prompts);
+    }
+
+    async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        runtime::note(&self.shared, runtime::Note::Resources);
+    }
+
+    async fn on_resource_updated(&self, params: ResourceUpdatedNotificationParam, _context: NotificationContext<RoleClient>) {
+        runtime::note(&self.shared, runtime::Note::Updated(params.uri));
+    }
+
+    async fn on_progress(&self, params: ProgressNotificationParam, _context: NotificationContext<RoleClient>) {
+        self.shared.hub.progress(params).await;
+    }
+
+    /// `notifications/elicitation/complete`: the owner finished what an address asked.
+    async fn on_custom_notification(&self, notification: CustomNotification, _context: NotificationContext<RoleClient>) {
+        if notification.method == "notifications/elicitation/complete" {
+            if let Some(id) = notification.params.as_ref().and_then(|p| p["elicitationId"].as_str()) {
+                self.shared.hub.address_done(id).await;
+            }
+        }
     }
 }
 
@@ -685,6 +717,7 @@ impl Server {
         tracing::info!("MCP server `{}` speaks {}", self.cfg.name, conn.protocol);
         let mut tools = if conn.capabilities().get("tools").is_some() { self.list_tools(&conn).await? } else { Vec::new() };
         tools.extend(service_entries(&self.cfg, &conn.capabilities()));
+        tools.extend(runtime::entries(&self.cfg, &conn.capabilities()));
         Ok((conn, tools))
     }
 
@@ -720,6 +753,7 @@ impl Server {
         T: IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
     {
+        let _ = shared.hub.who.set(runtime::Who { server: self.cfg.name.clone(), sampling: sampling.clone(), timeout: self.cfg.timeout });
         let client = Client { server: self.cfg.name.clone(), sampling, timeout: self.cfg.timeout, shared: shared.clone() };
         let started = tokio::time::timeout(self.cfg.timeout, client.serve_with_lifecycle(transport, lifecycle())).await.map_err(|_| anyhow!("no answer within {}s", self.cfg.timeout.as_secs()))?;
         let service = started.map_err(|e| {
@@ -727,7 +761,9 @@ impl Server {
         })?;
         let protocol = service.peer_info().map(|i| i.protocol_version.to_string()).unwrap_or_default();
         let (group, child) = process.unzip();
-        Ok(Arc::new(Conn { service, shared, protocol, closed: AtomicBool::new(false), active: AtomicUsize::new(0), _group: group, _child: child }))
+        let conn = Arc::new(Conn { service, shared, protocol, closed: AtomicBool::new(false), active: AtomicUsize::new(0), _group: group, _child: child });
+        runtime::start(&conn);
+        Ok(conn)
     }
 
     async fn list_tools(&self, conn: &Arc<Conn>) -> Result<Vec<ToolEntry>> {
@@ -764,7 +800,8 @@ impl Server {
         let service = &conn.service;
         let work = async {
             match method {
-                "tools/call" => json(service.call_tool(params_of(method, params)?).await?),
+                "tools/call" => runtime::call_tool(conn, params_of(method, params)?).await,
+                "tasks/get" | "tasks/cancel" | "zen/tasks/list" | "resources/subscribe" | "resources/unsubscribe" | "zen/resources/updates" => runtime::operate(conn, method, params).await,
                 "resources/list" => json(service.list_resources(Some(params_of(method, params)?)).await?),
                 "resources/templates/list" => json(service.list_resource_templates(Some(params_of(method, params)?)).await?),
                 "resources/read" => json(service.read_resource(params_of(method, params)?).await?),
@@ -785,21 +822,25 @@ impl Server {
         let _counted = Counted(conn);
         let timeout = self.cfg.timeout;
         let (pause, mut clock) = watch::channel(Some(Instant::now() + timeout));
+        let pause = Arc::new(pause);
+        // What progress and tasks need of the call: its idle clock and the owner's session (runtime.rs).
+        let sink = Arc::new(runtime::Sink { pause: pause.clone(), timeout, target: context.map(|(app, session)| (app.clone(), session)) });
         let _registered: Option<Registered>;
         let mut work: Pin<Box<dyn std::future::Future<Output = Result<T, ServiceError>> + Send + 'a>> = match context {
             Some((app, session)) => {
-                let call = Interactive { app: app.clone(), session, pause: Arc::new(pause) };
+                let call = Interactive { app: app.clone(), session, pause };
                 let number = conn.shared.next_call.fetch_add(1, Ordering::SeqCst);
                 conn.shared.calls.lock().unwrap_or_else(|e| e.into_inner()).insert(number, call.clone());
                 _registered = Some(Registered(&conn.shared, number));
-                Box::pin(CALL.scope(call, work))
+                Box::pin(runtime::SINK.scope(sink, CALL.scope(call, work)))
             }
             None => {
                 _registered = None;
-                Box::pin(work)
+                Box::pin(runtime::SINK.scope(sink, work))
             }
         };
-        let cap = if context.is_some() { timeout.max(Duration::from_secs(600)) } else { timeout };
+        // The idle clock is `timeout` (progress and forms move it); the whole call may last 10 minutes.
+        let cap = timeout.max(Duration::from_secs(600));
         let waited = tokio::time::timeout(cap, async {
             loop {
                 let due = *clock.borrow_and_update();
@@ -874,7 +915,7 @@ fn service_method(name: &str) -> Option<&'static str> {
         "zen_resources_read" => Some("resources/read"),
         "zen_prompts_list" => Some("prompts/list"),
         "zen_prompts_get" => Some("prompts/get"),
-        _ => None,
+        other => runtime::method(other),
     }
 }
 
@@ -1222,6 +1263,7 @@ pub async fn status() -> Value {
     let mut counts = HashMap::new();
     let mut logins = HashMap::new();
     let mut protocols = HashMap::new();
+    let (mut tasks, mut subscriptions) = (HashMap::new(), HashMap::new());
     for server in servers {
         if let Some(state) = server.cfg.url.as_deref().and_then(|u| auth::login_state(&server.cfg.name, u)) {
             logins.insert(server.cfg.name.clone(), state);
@@ -1229,12 +1271,18 @@ pub async fn status() -> Value {
         if let Ok(state) = server.state.try_lock() {
             counts.insert(server.cfg.name.clone(), state.tools.len());
             if let Some(protocol) = &state.protocol { protocols.insert(server.cfg.name.clone(), protocol.clone()); }
+            if let Some(conn) = &state.conn {
+                // What is running or followed on the server now (runtime.rs).
+                let (open, subscribed) = (conn.shared.hub.open_tasks(), conn.shared.hub.subscribed());
+                if !open.is_empty() { tasks.insert(server.cfg.name.clone(), open); }
+                if !subscribed.is_empty() { subscriptions.insert(server.cfg.name.clone(), subscribed); }
+            }
             if let Some(error) = &state.error { problems.push(format!("server `{}`: {error}", server.cfg.name)); }
         } else {
             counts.insert(server.cfg.name.clone(), 0);
         }
     }
-    json!({ "config": config_path(), "servers": counts, "protocol": protocols, "login": logins, "problems": problems })
+    json!({ "config": config_path(), "servers": counts, "protocol": protocols, "login": logins, "tasks": tasks, "subscriptions": subscriptions, "problems": problems })
 }
 
 /// A server's configuration, as mcp.json has it now.

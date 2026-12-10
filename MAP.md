@@ -104,8 +104,13 @@ One list per session, in a fixed order (`agent.rs::specs`):
   MCP App inline; the prompt compiler leaves it out.
   The connections are the official SDK's (`rmcp`, ADR 0004): protocol 2026-07-28 by `server/discover`,
   older servers by `initialize` (2025-11-25 … 2024-11-05), stdio and streamable HTTP, forms by legacy
-  request or MRTR; the negotiated revision per server is in `GET /mcp` (`protocol`). Roots, subscriptions, legacy
-  HTTP+SSE, URL elicitation and Tasks are not supported yet.
+  request or MRTR; the negotiated revision per server is in `GET /mcp` (`protocol`). `mcp/runtime.rs` is what
+  surrounds a call: progress (a server that reports it isn't timed out; live event `mcp_progress`), cancel (Stop
+  cancels the request and any task), Tasks (SEP-2663: followed to the result, or left running with `zen_tasks_get` /
+  `zen_tasks_cancel` / `zen_tasks_list`; live event `mcp_task`), URL elicitation and -32042 (shown to the owner in
+  `zen mcp-pending`, never opened; `mcp_elicitation_complete`) and subscriptions (`subscriptions/listen` on 2026
+  servers, `resources/subscribe` on older ones: `zen_resources_subscribe` / `_unsubscribe` / `_updates`; `GET /mcp`
+  shows `tasks` and `subscriptions`). Roots and legacy HTTP+SSE are not supported yet.
 - Work: `ask` (questions to the owner), `verify` (`agent.rs`: the kernel runs the checks, a fresh
   verifier session judges the rest), `delegate` (`delegate.rs`: subagents in parallel, each optionally in a `role`
   (`roles.rs`, below; with neither a role nor a model, System One may pick one, `role_pick`); on the task's model, else the role's, else the other agent's, else the roles
