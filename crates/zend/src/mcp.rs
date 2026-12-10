@@ -89,6 +89,7 @@ use uuid::Uuid;
 use crate::tools;
 
 mod auth;
+mod catalog;
 mod connectors;
 mod discovery;
 mod events;
@@ -96,6 +97,7 @@ mod ext_auth;
 mod login;
 mod runtime;
 
+pub(crate) use catalog::{api_catalog, api_complete, api_prompt, api_read, api_skill_approval, api_skill_load, find_section as skills_find_section, load_named as skills_load_named};
 pub(crate) use connectors::{api_add, api_call, api_detail, api_list, api_remove, api_resource, api_set_tool};
 pub(crate) use discovery::api_discover;
 pub(crate) use login::{finish as login_finish, start as login_start};
@@ -303,6 +305,13 @@ impl Client {
     }
 }
 
+/// MCP Apps: zenbot draws a tool's `ui://` HTML inline (web/src/zen/PluginFrame.svelte, app-bridge),
+/// so it says so; a server may register its UI only for clients that declare this.
+const UI_EXTENSION_ID: &str = "io.modelcontextprotocol/ui";
+fn ui_extension() -> JsonObject {
+    json!({ "mimeTypes": ["text/html;profile=mcp-app"] }).as_object().cloned().unwrap_or_default()
+}
+
 #[allow(deprecated)] // sampling is deprecated in 2026-07-28; plugins with `ai` still use it
 impl ClientHandler for Client {
     /// What zenbot offers a server: forms and addresses (elicitation) and tasks to all, sampling
@@ -310,7 +319,7 @@ impl ClientHandler for Client {
     fn get_info(&self) -> ClientConfig {
         let mut capabilities = ClientCapabilities::default();
         capabilities.elicitation = Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()).with_url(UrlElicitationCapability::new()));
-        capabilities.extensions = Some(ExtensionCapabilities::from([(TASKS_EXTENSION_ID.to_string(), JsonObject::new()), (events::EXTENSION_ID.to_string(), JsonObject::new())]));
+        capabilities.extensions = Some(ExtensionCapabilities::from([(TASKS_EXTENSION_ID.to_string(), JsonObject::new()), (events::EXTENSION_ID.to_string(), JsonObject::new()), (UI_EXTENSION_ID.to_string(), ui_extension())]));
         for id in self.shared.extensions.get().into_iter().flatten() {
             capabilities.extensions.get_or_insert_with(Default::default).insert((*id).to_string(), JsonObject::new());
         }
@@ -825,6 +834,9 @@ impl Server {
                 "resources/list" => json(service.list_resources(Some(params_of(method, params)?)).await?),
                 "resources/templates/list" => json(service.list_resource_templates(Some(params_of(method, params)?)).await?),
                 "resources/read" => json(service.read_resource(params_of(method, params)?).await?),
+                "completion/complete" => json(service.complete(params_of(method, params)?).await?),
+                "skills/list" => json(service.list_skills(Some(params_of(method, params)?)).await?),
+                "skills/get" => json(service.get_skill(params_of(method, params)?).await?),
                 "prompts/list" => json(service.list_prompts(Some(params_of(method, params)?)).await?),
                 "prompts/get" => json(service.get_prompt(params_of(method, params)?).await?),
                 other => Err(ServiceError::McpError(McpError::invalid_request(format!("zenbot makes no `{other}` requests"), None))),

@@ -374,7 +374,17 @@ If a question goes unanswered, take your recommended option and say it was an as
             out(content, is_error)
         }
         "find_skills" | "load_skill" => {
-            let (content, is_error) = crate::skills::run_tool(&app.db, session, &who.skill_roots(), name, args).await;
+            // A connector's skill is `mcp:<server>:<uri>` (mcp/catalog.rs): its own load, never a local folder's.
+            if name == "load_skill" && args["name"].as_str().is_some_and(|n| n.starts_with("mcp:")) {
+                let (content, is_error) = crate::mcp::skills_load_named(who, args["name"].as_str().unwrap_or(""), args["file"].as_str()).await;
+                return out(content, is_error);
+            }
+            let (mut content, is_error) = crate::skills::run_tool(&app.db, session, &who.skill_roots(), name, args).await;
+            if name == "find_skills" {
+                if let Some(more) = crate::mcp::skills_find_section(who, args["query"].as_str().unwrap_or("")).await {
+                    content = format!("{content}\n\n{more}");
+                }
+            }
             out(content, is_error)
         }
         "verify" => Some(verify(app, session, workspace, who, args).await),

@@ -47,4 +47,4 @@ cc = "1"
 
 [dev-dependencies]
 # MCP servers for the client's tests: the SDK's own server side, in process (stdio-like and HTTP).
-rmcp = { version = "3.13", default-features = false, features = ["client", "server", "transport-streamable-http-server"] }
+rmcp = { version = "3.13", default-features = false, features = ["client", "server", "transport-streamable-http-server", "skills-fs"] }

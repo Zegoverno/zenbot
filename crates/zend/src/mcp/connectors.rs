@@ -121,7 +121,7 @@ pub(super) fn switched(server: &Server, tools: Vec<ToolEntry>) -> Vec<ToolEntry>
 }
 
 /// Write a file the owner alone reads, through a temporary file in the same folder.
-fn write_atomic(path: &Path, text: &str) -> Result<()> {
+pub(super) fn write_atomic(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().context("no folder")?;
@@ -151,15 +151,15 @@ fn read_config() -> Result<Value> {
     }
 }
 
-fn err(status: StatusCode, why: impl Into<String>) -> ApiError {
+pub(super) fn err(status: StatusCode, why: impl Into<String>) -> ApiError {
     ApiError(status, why.into())
 }
-fn bad(why: impl Into<String>) -> ApiError {
+pub(super) fn bad(why: impl Into<String>) -> ApiError {
     err(StatusCode::BAD_REQUEST, why)
 }
 
 /// The global, non-plugin server `name` as the registry has it.
-async fn global(name: &str) -> ApiResult<Arc<Server>> {
+pub(super) async fn global(name: &str) -> ApiResult<Arc<Server>> {
     super::refresh().await;
     let server = REGISTRY.lock().await.servers.get(name).filter(|s| s.cfg.plugin.is_none() && s.agent.is_none()).cloned();
     server.ok_or_else(|| err(StatusCode::NOT_FOUND, format!("no connector `{name}` (a plugin's server is managed under Plugins)")))
@@ -348,6 +348,8 @@ pub(crate) async fn api_remove(UrlPath(name): UrlPath<String>) -> ApiResult<Json
     }
     // `name` passed the registry (letters, digits, - and _), so it can't leave the folder.
     let _ = std::fs::remove_file(auth::directory().join(format!("{name}.json")));
+    // A removed server's skill approvals go with it: a new server of that name starts unapproved.
+    super::catalog::forget(&name);
     Ok(Json(json!({ "removed": name })))
 }
 
@@ -369,7 +371,7 @@ pub(crate) async fn api_resource(UrlPath(name): UrlPath<String>, Query(q): Query
         return Err(err(StatusCode::FORBIDDEN, "an app reads only ui:// resources"));
     }
     let (conn, tools) = server.ensure().await.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
-    if !declared(&tools).iter().any(|u| *u == q.uri) {
+    if !declared(&tools).contains(&q.uri) {
         return Err(err(StatusCode::FORBIDDEN, format!("no tool of `{name}` that is on declares {}", q.uri)));
     }
     let r = server.operate(&conn, "resources/read", json!({ "uri": q.uri }), None).await.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
