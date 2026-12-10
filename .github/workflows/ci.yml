@@ -59,6 +59,8 @@ jobs:
       - name: Chromium for the web app's end-to-end tests (Playwright)
         working-directory: web
         run: npm ci --no-audit --no-fund && npx playwright install --with-deps chromium
+      - name: Let Chromium's sandbox make user namespaces (Preview screenshots run it sandboxed)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Marketplace self-test, web types, unit and browser tests (scripts/check.sh --web)
         run: scripts/check.sh --web
 
