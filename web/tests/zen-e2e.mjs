@@ -281,6 +281,8 @@ const kernel = createServer(async (req, res) => {
       ...old,
     ], archived: 2, archived_jobs: 1 });
   }
+  // The command line resolves a session id against the list (zen-client `resolve`).
+  if (r === 'GET /api/sessions') return json(res, u.searchParams.get('archived') === 'true' ? [] : [{ id: 's1' }, { id: 's2' }]);
   if (r === 'POST /api/sessions') {
     created.push(body);
     return json(res, session('s2', null, { agent: body.agent ?? 'zenbot' }));
