@@ -205,6 +205,19 @@ let userText = '# You\n';
 let tasks = [{ project: 'acme', text: 'Price the offer', id: 't1', rev: 'r1', due: '2026-10-29', priority: 'urgent', goal: null, done: false }];
 let revision = 1;
 // ---- the stand-in kernel ----
+// Connectors (ADR 0004): one server, "weather", with prompts, a resource and a template, completion,
+// a skill whose approval is the owner's, and the requests waiting on the owner (mcp_interaction.rs).
+const SKILL_SET = 'sha256:aaaa';
+const weatherCatalog = () => ({ name: 'weather', error: null, problems: [], completions: true,
+  prompts: [{ name: 'review', title: 'Review a file', description: 'Ask for a review', arguments: [{ name: 'file', description: 'Which file', required: true }] }, { name: 'daily', title: null, description: 'The daily brief', arguments: [] }],
+  resources: [{ uri: 'weather://cities', name: 'cities', title: 'City list', description: 'Cities served', mimeType: 'text/plain', size: 2048 }],
+  templates: [{ uriTemplate: 'weather://city/{name}', name: 'city', title: 'One city', description: 'A city by name', mimeType: 'text/plain', variables: ['name'] }],
+  skills: [{ uri: 'skill://forecast/SKILL.md', name: 'forecast', description: 'How to read a forecast', files: 2, bytes: 1500, dynamic: false, set: SKILL_SET, approval: skillApproved ? 'approved' : 'none', asks_allowed_tools: true, id: 'mcp:weather:skill://forecast/SKILL.md' }] });
+let skillApproved = false;
+const mcpLog = [];
+let mcpPending = [];
+/** Sends a live event on the latest session socket (the test plays the kernel's side). */
+let liveSend = () => {};
 const json = (res, body, status = 200) => {
   res.writeHead(status, { 'content-type': 'application/json' });
   res.end(JSON.stringify(body));
@@ -369,6 +382,30 @@ const kernel = createServer(async (req, res) => {
       return json(res, { content: [{ type: 'text', text: `rolled ${body.arguments?.sides ?? 6}: 4` }], _meta: { ui: { resourceUri: 'ui://zenfx/app' } } });
     }
   }
+  if (r === 'GET /api/mcp/servers') return json(res, { servers: [{ name: 'weather', kind: 'url', url: 'https://mcp.weather.example/mcp', managed: true, login: 'signed in', protocol: '2026-07-28', tools: 1, tools_on: 1, error: null }], switches_damaged: false });
+  if (r === 'GET /api/mcp/servers/weather') return json(res, { name: 'weather', tools: [{ name: 'forecast', description: 'A forecast', read_only: true, destructive: false, on: true, set: true, app: null, app_only: false }], protocol: '2026-07-28', prompts: true, resources: true, login: 'signed in', error: null });
+  if (r === 'GET /api/mcp/catalog') return json(res, { servers: [weatherCatalog()] });
+  if (r === 'GET /api/mcp/pending') return json(res, { requests: mcpPending });
+  const mp = /^POST \/api\/mcp\/pending\/([^/]+)$/.exec(r);
+  if (mp) { mcpLog.push({ route: 'respond', id: mp[1], body }); mcpPending = mcpPending.filter((x) => x.id !== mp[1]); return json(res, { id: mp[1], action: body.action }); }
+  if (r === 'POST /api/mcp/servers/weather/prompts/get') {
+    mcpLog.push({ route: 'prompt', body });
+    return json(res, { description: null, text: body.name === 'review' ? `Please review ${body.arguments.file}.` : 'Daily brief text.' });
+  }
+  if (r === 'POST /api/mcp/servers/weather/resources/read') {
+    mcpLog.push({ route: 'read', body });
+    return json(res, { uri: body.uri ?? 'weather://city/x', text: `<mcp-resource uri="${body.uri ?? `weather://city/${body.arguments.name}`}" external="true">\nRead it\n</mcp-resource>` });
+  }
+  if (r === 'POST /api/mcp/servers/weather/complete') {
+    mcpLog.push({ route: 'complete', body });
+    return json(res, { supported: true, values: body.argument.name === 'file' ? ['src/main.rs', 'src/lib.rs'] : ['Lisbon', 'Porto'], total: 2, has_more: false });
+  }
+  if (r === 'PUT /api/mcp/servers/weather/skills/approval') {
+    mcpLog.push({ route: 'approval', body });
+    if (body.set && body.set !== SKILL_SET) return json(res, { error: 'the skill\'s files changed since you looked: open it again' }, 409);
+    skillApproved = body.approved;
+    return json(res, { approval: body.approved ? 'approved' : 'none', set: SKILL_SET });
+  }
   if (r === 'POST /api/tasks/t1/agent') {
     assert.equal(body.agent, 'rex');
     assert.equal(body.rev, tasks.find(t => t.id === 't1').rev);
@@ -388,6 +425,7 @@ kernel.on('upgrade', (req, socket) => {
     const head = data.length < 126 ? Buffer.from([0x81, data.length]) : Buffer.from([0x81, 126, data.length >> 8, data.length & 255]);
     socket.write(Buffer.concat([head, data]));
   };
+  liveSend = send;
   let long = null;
   socket.on('data', (buf) => {
     if ((buf[0] & 0x0f) !== 1) return;
@@ -430,6 +468,16 @@ kernel.on('upgrade', (req, socket) => {
       send({ type: 'message', message: { role: 'user', content: m.text } });
       send({ type: 'busy', busy: true, model: 'faux/smoke' });
       send({ type: 'delta', delta: 'Thinking it over' });
+      long = setTimeout(() => {}, 60_000);
+      return;
+    }
+    if (m.text === 'Run the forecast') {
+      // A connector's tool that reports progress and is a task: the live events the kernel emits (runtime.rs).
+      send({ type: 'message', message: { role: 'user', content: m.text } });
+      send({ type: 'busy', busy: true, model: 'faux/smoke' });
+      send({ type: 'tool_start', call_id: 'f1', name: 'weather__forecast', args: { city: 'Lisbon' } });
+      send({ type: 'mcp_progress', server: 'weather', tool: 'forecast', progress: 3, total: 10, message: 'Fetching stations' });
+      send({ type: 'mcp_task', server: 'weather', tool: 'forecast', task_id: 't9', status: 'working' });
       long = setTimeout(() => {}, 60_000);
       return;
     }
@@ -1810,6 +1858,135 @@ try {
   assert.equal(await page.locator('iframe').count(), 0);
   await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await page.getByRole('textbox', { name: 'Markdown source' }).waitFor();
+
+
+  // Connectors: Settings shows what a connector offers (prompts, resources, a skill with the owner's approval).
+  const mcpShots = process.env.ZEN_MCP_SHOTS;
+  if (mcpShots) mkdirSync(mcpShots, { recursive: true });
+  await page.goto(`${base}/?view=settings`);
+  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Connectors', exact: true }).click();
+  await page.locator('[data-connector="weather"] .li').click();
+  const cat = page.locator('[data-catalog="weather"]');
+  await cat.waitFor();
+  assert.deepEqual(await cat.locator('[data-prompt]').evaluateAll((l) => l.map((e) => e.dataset.prompt)), ['review', 'daily'], 'the catalog lists the prompts');
+  assert.ok((await cat.locator('[data-prompt="review"]').innerText()).includes('file *'), 'a prompt shows its required argument');
+  await cat.locator('[data-resource="weather://cities"]').waitFor();
+  await cat.locator('[data-template="weather://city/{name}"]').waitFor();
+  const skillRow = cat.locator('[data-skill="forecast"]');
+  assert.equal(await skillRow.getAttribute('data-approval'), 'none', 'a skill starts unapproved');
+  assert.ok((await skillRow.innerText()).includes('ignored'), 'a skill that asks for tools says they are ignored');
+  for (const [label, vp] of [['desktop', { width: 1280, height: 900 }], ['phone', { width: 390, height: 844 }]]) {
+    await page.setViewportSize(vp);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${label}: the connector detail doesn't overflow sideways`);
+    if (mcpShots) { await cat.scrollIntoViewIfNeeded(); await page.screenshot({ path: `${mcpShots}/connector-detail-${label}.png` }); }
+  }
+  await page.setViewportSize({ width: 1300, height: 850 });
+  await skillRow.getByRole('switch').click();
+  await until(() => mcpLog.some((l) => l.route === 'approval'), 'the approval reaches the kernel');
+  assert.deepEqual(mcpLog.find((l) => l.route === 'approval').body, { uri: 'skill://forecast/SKILL.md', approved: true, set: SKILL_SET }, 'approval carries the set the owner saw');
+  await page.locator('[data-skill="forecast"][data-approval="approved"]').waitFor();
+  await skillRow.getByRole('switch').click();
+  await page.locator('[data-skill="forecast"][data-approval="none"]').waitFor();
+  assert.deepEqual(mcpLog.filter((l) => l.route === 'approval').at(-1).body, { uri: 'skill://forecast/SKILL.md', approved: false }, 'revoking sends no set');
+
+  // A connector tool running: its progress and task state show under the working row, and go when it ends.
+  await page.goto(`${base}/?s=s1`);
+  const mbox = page.getByRole('textbox', { name: 'message' });
+  await mbox.fill('Run the forecast');
+  await mbox.press('Enter');
+  const gauge = page.locator('[data-mcp-gauge="forecast"]');
+  await gauge.waitFor();
+  await gauge.locator('[data-gauge-text]', { hasText: 'Fetching stations · 3 of 10' }).waitFor();
+  assert.equal(await gauge.locator('[role=progressbar]').getAttribute('aria-valuenow'), '30', 'the bar is 3 of 10');
+  await gauge.locator('[data-gauge-task]', { hasText: 'task working' }).waitFor();
+  liveSend({ type: 'mcp_progress', server: 'weather', tool: 'forecast', progress: 7, total: 10, message: 'Merging' });
+  liveSend({ type: 'mcp_task', server: 'weather', tool: 'forecast', task_id: 't9', status: 'input_required' });
+  await gauge.locator('[data-gauge-text]', { hasText: 'Merging · 7 of 10' }).waitFor();
+  await gauge.locator('[data-gauge-task]', { hasText: 'task input required' }).waitFor();
+  assert.equal(await gauge.locator('[role=progressbar]').getAttribute('aria-valuenow'), '70');
+  assert.equal(await page.locator('[data-mcp-gauge]').count(), 1, 'one gauge for one call');
+
+  // A request waiting on the owner: an address is shown whole, as a link, and never opened by the page.
+  const requested = [];
+  page.on('request', (rq) => { if (rq.url().includes('auth.example.com')) requested.push(rq.url()); });
+  const loginUrl = 'https://auth.example.com/login?session=abc123&next=%2Fdone';
+  mcpPending = [
+    { id: 'p-other', session: 'someone-else', server: 'weather', message: 'Not this chat', schema: { mode: 'url', url: 'https://other.example.com/' }, mode: 'url', url: 'https://other.example.com/', created_at: now, expires_at: now },
+    { id: 'p-url', session: 's1', server: 'weather', message: 'Sign in to Weather to continue', schema: { mode: 'url', url: loginUrl, elicitationId: 'e1' }, mode: 'url', url: loginUrl, created_at: now, expires_at: now },
+  ];
+  pushEvent({ topic: 'mcp' });
+  const urlCard = page.locator('[data-mcp-pending="p-url"]');
+  await urlCard.waitFor();
+  assert.equal(await page.locator('[data-mcp-pending]').count(), 1, 'only this session\'s requests show');
+  const link = urlCard.locator('[data-mcp-url]');
+  assert.equal(await link.getAttribute('href'), loginUrl, 'the link is the whole address');
+  assert.equal((await link.innerText()).trim(), loginUrl, 'the address is shown in full');
+  assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(await link.getAttribute('target'), '_blank');
+  assert.ok((await urlCard.innerText()).includes('hasn\'t opened it'), 'the card says nothing was opened');
+  await page.waitForTimeout(400);
+  assert.deepEqual(requested, [], 'the page never fetches or opens the address by itself');
+  for (const [label, vp] of [['desktop', { width: 1280, height: 900 }], ['phone', { width: 390, height: 844 }]]) {
+    await page.setViewportSize(vp);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${label}: the address card doesn't overflow sideways`);
+    if (mcpShots) await page.screenshot({ path: `${mcpShots}/url-card-${label}.png` });
+  }
+  await page.setViewportSize({ width: 1300, height: 850 });
+  await urlCard.getByRole('button', { name: /Accept/ }).click();
+  await until(() => mcpLog.some((l) => l.route === 'respond' && l.id === 'p-url'), 'the answer reaches the kernel');
+  assert.deepEqual(mcpLog.find((l) => l.route === 'respond' && l.id === 'p-url').body, { action: 'accept' }, 'accepting an address sends no content');
+  await urlCard.waitFor({ state: 'detached' });
+  assert.deepEqual(requested, [], 'accepting does not open the address either');
+  // A form request: its fields, answered with content; declining sends none.
+  mcpPending = [{ id: 'p-form', session: 's1', server: 'weather', message: 'Which city?', schema: { type: 'object', properties: { city: { type: 'string', title: 'City' }, days: { type: 'integer' }, metric: { type: 'boolean' } }, required: ['city'] }, mode: 'form', url: null, created_at: now, expires_at: now }];
+  pushEvent({ topic: 'mcp' });
+  const formCard = page.locator('[data-mcp-pending="p-form"]');
+  await formCard.waitFor();
+  await formCard.getByLabel('City *').fill('Lisbon');
+  await formCard.getByLabel('days').fill('3');
+  await formCard.getByLabel('metric').check();
+  await formCard.getByRole('button', { name: 'Send', exact: true }).click();
+  await until(() => mcpLog.some((l) => l.id === 'p-form'), 'the form answer reaches the kernel');
+  assert.deepEqual(mcpLog.find((l) => l.id === 'p-form').body, { action: 'accept', content: { city: 'Lisbon', days: 3, metric: true } });
+  await formCard.waitFor({ state: 'detached' });
+  liveSend({ type: 'tool_end', call_id: 'f1', is_error: false, ms: 900 });
+  await gauge.waitFor({ state: 'detached' });
+  liveSend({ type: 'end', error: null, turn: { input_tokens: 1, output_tokens: 1 }, next: false });
+  liveSend({ type: 'idle' });
+
+  // The composer's connector button: a prompt with arguments (completed as typed), then a resource.
+  await page.reload();
+  const mbox2 = page.getByRole('textbox', { name: 'message' });
+  await mbox2.fill('Before:');
+  await page.locator('[data-mcp-picker]').click();
+  const pop = page.locator('[data-mcp-pop]');
+  await pop.locator('[data-pick-prompt="daily"]').waitFor();
+  await pop.locator('[data-pick-resource="weather://cities"]').waitFor();
+  await pop.locator('[data-pick-template="weather://city/{name}"]').waitFor();
+  if (mcpShots) await page.screenshot({ path: `${mcpShots}/composer-picker.png` });
+  await pop.locator('[data-pick-prompt="review"]').click();
+  const fileArg = pop.locator('[data-arg="file"]');
+  await fileArg.fill('src/m');
+  await until(() => mcpLog.some((l) => l.route === 'complete'), 'completion is asked as the owner types');
+  const completeBody = mcpLog.find((l) => l.route === 'complete').body;
+  assert.deepEqual(completeBody, { ref: { type: 'ref/prompt', name: 'review' }, argument: { name: 'file', value: 'src/m' }, context: {} });
+  await untilAsync(async () => (await pop.locator('datalist option').count()) === 2, 'the suggestions fill the list');
+  await fileArg.fill('src/main.rs');
+  await pop.getByRole('button', { name: 'Insert', exact: true }).click();
+  await untilAsync(async () => (await mbox2.inputValue()) === 'Before:\n\nPlease review src/main.rs.', 'the expanded prompt lands after what was typed');
+  assert.deepEqual(mcpLog.find((l) => l.route === 'prompt').body, { name: 'review', arguments: { file: 'src/main.rs' } });
+  assert.equal(await pop.count(), 0, 'the picker closes');
+  assert.equal(prompts.at(-1) !== 'Before:\n\nPlease review src/main.rs.', true, 'nothing is sent until the owner sends it');
+  await page.locator('[data-mcp-picker]').click();
+  await pop.locator('[data-pick-resource="weather://cities"]').click();
+  await untilAsync(async () => (await mbox2.inputValue()).endsWith('<mcp-resource uri="weather://cities" external="true">\nRead it\n</mcp-resource>'), 'a resource is read into the message');
+  assert.deepEqual(mcpLog.find((l) => l.route === 'read').body, { uri: 'weather://cities' });
+  await page.locator('[data-mcp-picker]').click();
+  await pop.locator('[data-pick-template="weather://city/{name}"]').click();
+  await pop.locator('[data-arg="name"]').fill('Porto');
+  await pop.getByRole('button', { name: 'Insert', exact: true }).click();
+  await untilAsync(async () => (await mbox2.inputValue()).includes('uri="weather://city/Porto"'), 'a template is read with its arguments');
+  assert.deepEqual(mcpLog.filter((l) => l.route === 'read').at(-1).body, { template: 'weather://city/{name}', arguments: { name: 'Porto' } });
 
   assert.deepEqual(errors, []);
   console.log('zen e2e: all passed');
