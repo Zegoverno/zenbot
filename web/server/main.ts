@@ -167,8 +167,8 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL) {
     case 'GET /api/commands':
       return send(res, 200, { commands: await commands.list() });
     case 'POST /api/command': {
-      const b = (await readBody(req)) as { name?: unknown; args?: unknown };
-      return send(res, 200, await commands.run(b.name, b.args));
+      const b = (await readBody(req)) as { name?: unknown; args?: unknown; session?: unknown };
+      return send(res, 200, await commands.run(b.name, b.args, b.session));
     }
     case 'GET /api/file': {
       const rel = url.searchParams.get('path');

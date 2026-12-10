@@ -105,6 +105,12 @@ pub(crate) enum Cmd {
         #[arg(short, long)]
         session: Option<String>,
     },
+    /// A session's MCP servers and tools: no arguments lists them; `off <server>[/<tool>]…` / `on …` change that session only, `reset` turns everything back on
+    Tools {
+        words: Vec<String>,
+        #[arg(short, long)]
+        session: String,
+    },
     /// Rename a session
     Rename {
         title: Vec<String>,

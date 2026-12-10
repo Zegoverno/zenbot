@@ -49,6 +49,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("board", "", "every session, running or idle, with its subagents", Screen),
     cmd("model", "[model]", "this session's model (no argument: list them)", Session),
     cmd("effort", "[level]", "this session's thinking level (no argument: the model's levels)", Session),
+    cmd("tools", "[off|on <server>[/<tool>]… | reset]", "this session's MCP servers and tools (no argument: list them); `tools off` turns some off for this session only, `tools on` turns them back on, `tools reset` turns them all back on; what is off in Settings stays off", Session),
     cmd("rename", "<title>", "rename this session", Session),
     cmd("archive", "[done|partial|not-done] [1-10] [note]", "archive this session, saying how it ended and how well it went, 1-10 (partial: continue in a new session with a handoff)", Session),
     cmd("steer", "<message>", "change direction at the next tool boundary", Session),
@@ -104,6 +105,7 @@ pub enum Cmd {
     Model(Option<String>),
     Effort(Option<String>),
     Rename(String),
+    Tools(ToolsCmd),
     /// How the session ended (`done`, `partial`, `not-done`), if said; how well it went, 1 to 10, if said; and a note.
     Archive { outcome: Option<String>, rating: Option<u8>, note: Option<String> },
     Steer(String),
@@ -129,10 +131,19 @@ pub enum Cmd {
     Upgrade { check: bool },
 }
 
+/// What `tools` does: list this session's MCP servers and tools, switch some, or switch them all on.
+#[derive(Debug, PartialEq)]
+pub enum ToolsCmd {
+    List,
+    /// `server` or `server/tool` each.
+    Switch { on: bool, targets: Vec<(String, Option<String>)> },
+    Reset,
+}
+
 impl Cmd {
     /// Whether it acts on a session.
     pub fn needs_session(&self) -> bool {
-        matches!(self, Cmd::Model(Some(_)) | Cmd::Effort(Some(_)) | Cmd::Rename(_) | Cmd::Archive { .. } | Cmd::Steer(_))
+        matches!(self, Cmd::Model(Some(_)) | Cmd::Effort(Some(_)) | Cmd::Rename(_) | Cmd::Tools(_) | Cmd::Archive { .. } | Cmd::Steer(_))
     }
 }
 
@@ -183,6 +194,21 @@ pub fn parse(text: &str) -> Option<Result<Cmd, String>> {
         },
         "effort" => match words.len() {
             0 | 1 => Ok(Cmd::Effort(opt(rest))),
+            _ => usage(),
+        },
+        "tools" => match words.as_slice() {
+            [] | ["list"] => Ok(Cmd::Tools(ToolsCmd::List)),
+            ["reset"] => Ok(Cmd::Tools(ToolsCmd::Reset)),
+            [op @ ("on" | "off"), targets @ ..] if !targets.is_empty() => {
+                let targets: Vec<(String, Option<String>)> = targets.iter().map(|t| match t.split_once('/') {
+                    Some((s, tool)) => (s.to_string(), Some(tool.to_string())),
+                    None => (t.to_string(), None),
+                }).collect();
+                if targets.iter().any(|(s, t)| s.is_empty() || t.as_deref() == Some("")) {
+                    return Some(usage());
+                }
+                Ok(Cmd::Tools(ToolsCmd::Switch { on: *op == "on", targets }))
+            }
             _ => usage(),
         },
         "rename" if !rest.is_empty() => Ok(Cmd::Rename(rest.to_string())),
@@ -311,6 +337,7 @@ pub async fn run(c: &Client, cmd: &Cmd, session: Option<&str>) -> Result<Reply> 
             let s = c.patch(&format!("/api/sessions/{}", enc(&sid()?)), json!({ "effort": level })).await?;
             reply(format!("Thinking level: {}.", s["effort"].as_str().unwrap_or(level)), s)
         }
+        Cmd::Tools(op) => tools(c, &sid()?, op).await?,
         Cmd::Rename(title) => {
             let s = c.patch(&format!("/api/sessions/{}", enc(&sid()?)), json!({ "title": title })).await?;
             reply(format!("Renamed: {title}."), s)
@@ -681,6 +708,70 @@ pub fn describe_update(v: &Value) -> String {
 }
 
 /// MCP servers as `GET /api/mcp` lists them: tool counts, sign-in state and problems.
+/// Run `tools`: the session's MCP selection (`GET`/`PUT /api/sessions/{id}/mcp`, mcp/selection.rs).
+async fn tools(c: &Client, session: &str, op: &ToolsCmd) -> Result<Reply> {
+    let path = format!("/api/sessions/{}/mcp", enc(session));
+    Ok(match op {
+        ToolsCmd::List => {
+            let v = c.get(&path).await?;
+            reply(tools_list(&v), v)
+        }
+        ToolsCmd::Reset => {
+            let v = c.put(&path, json!({ "reset": true })).await?;
+            reply(format!("Everything that is on in Settings is on again for this session.\n{}", tools_count(&v)), v)
+        }
+        ToolsCmd::Switch { on, targets } => {
+            let (mut done, mut failed) = (Vec::new(), Vec::new());
+            let mut last = Value::Null;
+            for (server, tool) in targets {
+                let name = match tool { Some(t) => format!("`{server}/{t}`"), None => format!("`{server}`") };
+                match c.put(&path, json!({ "server": server, "tool": tool, "on": on })).await {
+                    Ok(v) => { done.push(name); last = v; }
+                    Err(e) => failed.push(format!("{name}: {e}")),
+                }
+            }
+            let mut out = Vec::new();
+            if !done.is_empty() {
+                out.push(format!("{} {} for this session.", done.join(", "), if *on { "on" } else { "off" }));
+            }
+            out.extend(failed.iter().cloned());
+            if !last.is_null() {
+                out.push(tools_count(&last));
+            }
+            if done.is_empty() {
+                bail!("{}", out.join("\n"));
+            }
+            reply(out.join("\n"), last)
+        }
+    })
+}
+
+fn tools_count(v: &Value) -> String {
+    format!("MCP tools on for this session: {} of {}.", v["tools_on"], v["tools_total"])
+}
+
+/// The servers with their counts, and the tools that are off with the reason; the ones that are
+/// on are counted, not listed (a connector can have a hundred).
+pub fn tools_list(v: &Value) -> String {
+    let servers = v["servers"].as_array().cloned().unwrap_or_default();
+    if servers.is_empty() {
+        return "No MCP servers for this session's agent (add them to ~/.zenbot/mcp.json).".into();
+    }
+    let mut out = vec![tools_count(v)];
+    for s in &servers {
+        let tools = s["tools"].as_array().cloned().unwrap_or_default();
+        let name = s["name"].as_str().unwrap_or("?");
+        let state = if s["on"] == false { "off (this session)".to_string() } else if let Some(e) = s["error"].as_str() { format!("not reachable: {e}") } else { format!("on · {} of {} tools", s["tools_on"], tools.len()) };
+        out.push(format!("- `{name}`: {state}"));
+        for t in &tools {
+            let why = if t["global"] == false { "off in Settings" } else if t["on"] == false { "off (this session)" } else { continue };
+            out.push(format!("  - `{name}/{}`: {why}", t["name"].as_str().unwrap_or("?")));
+        }
+    }
+    out.push("`tools off|on <server>[/<tool>]` changes this session; `tools reset` turns everything on again.".into());
+    out.join("\n")
+}
+
 pub fn mcp_status(r: &Value) -> String {
     let mut names: Vec<&String> = r["servers"].as_object().map(|m| m.keys().collect()).unwrap_or_default();
     names.sort();
@@ -886,6 +977,21 @@ mod tests {
     }
 
     #[test]
+    fn the_tools_list_counts_what_is_on_and_names_what_is_off_and_why() {
+        let v = json!({ "tools_on": 3, "tools_total": 5, "servers": [
+            { "name": "alpha", "on": true, "error": null, "tools_on": 2, "tools": [
+                { "name": "echo", "global": true, "on": false }, { "name": "add", "global": true, "on": true },
+                { "name": "slow", "global": false, "on": false }, { "name": "huge", "global": true, "on": true } ] },
+            { "name": "beta", "on": false, "error": null, "tools_on": 0, "tools": [{ "name": "echo", "global": true, "on": true }] },
+            { "name": "gamma", "on": true, "error": "still connecting", "tools_on": 0, "tools": [] } ] });
+        let text = tools_list(&v);
+        for line in ["MCP tools on for this session: 3 of 5.", "- `alpha`: on · 2 of 4 tools", "  - `alpha/echo`: off (this session)", "  - `alpha/slow`: off in Settings", "- `beta`: off (this session)", "- `gamma`: not reachable: still connecting"] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+        assert!(!text.contains("alpha/add") && !text.contains("beta/echo"), "{text}");
+    }
+
+    #[test]
     fn parses_the_commands_and_leaves_anything_else_alone() {
         assert_eq!(parse("jobs"), Some(Ok(Cmd::Jobs)));
         assert_eq!(parse("JOBS list"), Some(Ok(Cmd::Jobs)));
@@ -908,6 +1014,16 @@ mod tests {
         assert_eq!(parse("archive done 5 files changed"), archive(Some("done"), Some(5), Some("files changed")), "the number right after the outcome is the rating");
         assert_eq!(parse("archive done tests 7 pass"), archive(Some("done"), None, Some("tests 7 pass")), "a number later is part of the note");
         assert_eq!(parse("archive done 7.5"), archive(Some("done"), None, Some("7.5")));
+        let switch = |on: bool, t: &[(&str, Option<&str>)]| Some(Ok(Cmd::Tools(ToolsCmd::Switch { on, targets: t.iter().map(|(s, t)| (s.to_string(), t.map(String::from))).collect() })));
+        assert_eq!(parse("tools"), Some(Ok(Cmd::Tools(ToolsCmd::List))));
+        assert_eq!(parse("tools reset"), Some(Ok(Cmd::Tools(ToolsCmd::Reset))));
+        assert_eq!(parse("tools off linear"), switch(false, &[("linear", None)]));
+        assert_eq!(parse("TOOLS  on  linear/create_issue"), switch(true, &[("linear", Some("create_issue"))]));
+        assert_eq!(parse("tools off a b/c d/e/f"), switch(false, &[("a", None), ("b", Some("c")), ("d", Some("e/f"))]));
+        for bad in ["tools off", "tools on", "tools off /x", "tools off x/", "tools toggle x", "tools reset x"] {
+            assert!(matches!(parse(bad), Some(Err(_))), "{bad}");
+        }
+        assert!(Cmd::Tools(ToolsCmd::List).needs_session());
         assert_eq!(parse("rename A new title"), Some(Ok(Cmd::Rename("A new title".into()))));
         assert_eq!(parse("steer stop, use the other file"), Some(Ok(Cmd::Steer("stop, use the other file".into()))));
         assert_eq!(parse("memory sleep"), Some(Ok(Cmd::Sleep)));
@@ -933,7 +1049,7 @@ mod tests {
         assert!(matches!(parse("plugins add"), Some(Err(_))));
         assert!(matches!(parse("plugins add --yes"), Some(Err(_))));
         assert!(matches!(parse("plugins add a b"), Some(Err(_))));
-        for gone in ["done accept", "queue", "approve 1", "deny", "trust add docs.rs", "policy", "tools"] {
+        for gone in ["done accept", "queue", "approve 1", "deny", "trust add docs.rs", "policy"] {
             assert_eq!(parse(gone), None, "{gone} is gone");
         }
         assert_eq!(parse("board"), None, "a screen command is the web chat's own");

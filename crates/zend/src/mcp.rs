@@ -96,10 +96,16 @@ mod events;
 mod ext_auth;
 mod login;
 mod runtime;
+mod selection;
+
+/// Held by a test that points `ZEN_MCP_CONFIG` at a scratch file (process-wide; tests run in parallel).
+#[cfg(test)]
+pub(crate) static TEST_CONFIG: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) use catalog::{api_catalog, api_complete, api_prompt, api_read, api_skill_approval, api_skill_load, find_section as skills_find_section, load_named as skills_load_named};
 pub(crate) use connectors::{api_add, api_call, api_detail, api_list, api_remove, api_resource, api_set_tool};
 pub(crate) use discovery::api_discover;
+pub(crate) use selection::{api_get as api_session_tools, api_put as api_session_tools_set, load as session_selection, note_for as selection_note, Selection, MARK as SELECTION_MARK};
 pub(crate) use login::{finish as login_finish, start as login_start, DOCUMENT_PATH};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -978,9 +984,11 @@ fn service_entries(cfg: &ServerConfig, capabilities: &Value) -> Vec<ToolEntry> {
 
 /// Every server's tools (connecting the ones not yet connected, all at once), and what went wrong.
 /// A connected server's tools come from its last listing: no call is waited for.
-/// Only the servers `who` may use are listed (or started): `visible`.
-async fn catalog(who: &crate::agents::Agent) -> (Vec<ToolEntry>, Vec<String>) {
-    let (servers, mut problems) = visible(who).await;
+/// Only the servers `who` may use are listed (or started): `visible`, less what the session turned off (`sel`).
+async fn catalog(who: &crate::agents::Agent, sel: &Selection) -> (Vec<ToolEntry>, Vec<String>) {
+    let (mut servers, mut problems) = visible(who).await;
+    // A server the session turned off isn't started for it, and its problems aren't its business.
+    servers.retain(|(n, _)| !sel.server_off(n));
     let listed = futures_util::future::join_all(servers.iter().map(|(_, s)| {
         let server = s.clone();
         async move {
@@ -997,7 +1005,7 @@ async fn catalog(who: &crate::agents::Agent) -> (Vec<ToolEntry>, Vec<String>) {
     let mut tools = Vec::new();
     for ((name, _), res) in servers.iter().zip(listed) {
         match res {
-            Ok((_, t)) => tools.extend(t),
+            Ok((_, t)) => tools.extend(t.into_iter().filter(|t| sel.allows(t))),
             Err(e) => problems.push(format!("server `{name}`: {e:#}")),
         }
     }
@@ -1030,8 +1038,8 @@ fn one_line(d: &str) -> String {
     zen_proto::head(first, 200)
 }
 
-async fn find(query: &str, who: &crate::agents::Agent) -> (String, bool) {
-    let (tools, problems) = catalog(who).await;
+async fn find(query: &str, who: &crate::agents::Agent, sel: &Selection) -> (String, bool) {
+    let (tools, problems) = catalog(who, sel).await;
     let mut out = String::new();
     if tools.is_empty() {
         out.push_str(&format!("No MCP tools are available (servers are configured in {}).", config_path().display()));
@@ -1058,7 +1066,7 @@ async fn find(query: &str, who: &crate::agents::Agent) -> (String, bool) {
     (out, false)
 }
 
-async fn lookup(full: &str, who: &crate::agents::Agent) -> Result<ToolEntry> {
+async fn lookup(full: &str, who: &crate::agents::Agent, sel: &Selection) -> Result<ToolEntry> {
     // Match the longest configured prefix: server names may themselves contain underscores.
     let targeted = {
         let mut matches: Vec<_> = visible(who).await.0.into_iter().map(|(_, s)| s).filter(|s| full.starts_with(&format!("{}_", s.cfg.name))).collect();
@@ -1068,16 +1076,18 @@ async fn lookup(full: &str, who: &crate::agents::Agent) -> Result<ToolEntry> {
     let tools = if let Some(server) = targeted {
         server.ensure().await?.1
     } else {
-        catalog(who).await.0
+        catalog(who, &Selection::default()).await.0
     };
+    // Found, then checked against the session: "off for this session" says more than "no such tool".
+    let off = |t: &ToolEntry| if sel.allows(t) { Ok(t.clone()) } else { Err(anyhow!(sel.refusal(&t.server, Some(&t.name)))) };
     if let Some(t) = tools.iter().find(|t| t.full() == full) {
-        return Ok(t.clone());
+        return off(t);
     }
     // A bare tool name only when exactly one server has it: otherwise it could run another
     // server's tool of the same name.
     let mut bare = tools.into_iter().filter(|t| t.name == full);
     match (bare.next(), bare.next()) {
-        (Some(t), None) => Ok(t),
+        (Some(t), None) => off(&t),
         (Some(_), Some(_)) => Err(anyhow!("several servers have a tool `{full}`; use its full name from find_tools")),
         _ => Err(anyhow!("no MCP tool `{full}`; use find_tools")),
     }
@@ -1107,8 +1117,8 @@ pub fn result_text(result: &Value) -> String {
     parts.join("\n")
 }
 
-async fn call(app: &crate::AppState, session: Uuid, full: &str, args: &Value, who: &crate::agents::Agent) -> Result<tools::ToolOutput> {
-    let t = lookup(full, who).await?;
+async fn call(app: &crate::AppState, session: Uuid, full: &str, args: &Value, who: &crate::agents::Agent, sel: &Selection) -> Result<tools::ToolOutput> {
+    let t = lookup(full, who, sel).await?;
     let args = if args.is_null() { json!({}) } else { args.clone() };
     let missing = missing_args(&t.schema, &args);
     if !missing.is_empty() {
@@ -1249,9 +1259,17 @@ pub fn call_spec() -> Value {
 /// Run `find_tools`, `load_tool` or `call_tool` for agent `who`, over the servers it may use. None
 /// for other tools.
 pub async fn run_tool(app: &crate::AppState, session: Uuid, who: &crate::agents::Agent, name: &str, args: &Value) -> Option<tools::ToolOutput> {
+    if !matches!(name, "find_tools" | "load_tool" | "call_tool") {
+        return None;
+    }
+    // This session's own narrowing (selection.rs); a selection that can't be read fails closed.
+    let sel = match selection::load(&app.db, session).await {
+        Ok(s) => s,
+        Err(e) => return Some(tools::ToolOutput::text(format!("{e:#}"), true)),
+    };
     let (content, is_error) = match name {
-        "find_tools" => find(args["query"].as_str().unwrap_or(""), who).await,
-        "load_tool" => match lookup(args["name"].as_str().unwrap_or(""), who).await {
+        "find_tools" => find(args["query"].as_str().unwrap_or(""), who, &sel).await,
+        "load_tool" => match lookup(args["name"].as_str().unwrap_or(""), who, &sel).await {
             Ok(t) => {
                 let spec = format!("<tool name=\"{}\">\n{}\n\nParameters (JSON schema):\n{}\n</tool>\nRun it with call_tool.",
                     t.full(), t.description.trim(), serde_json::to_string_pretty(&t.schema).unwrap_or_default());
@@ -1259,7 +1277,7 @@ pub async fn run_tool(app: &crate::AppState, session: Uuid, who: &crate::agents:
             }
             Err(e) => (format!("{e:#}"), true),
         },
-        "call_tool" => match call(app, session, args["name"].as_str().unwrap_or(""), &args["arguments"], who).await {
+        "call_tool" => match call(app, session, args["name"].as_str().unwrap_or(""), &args["arguments"], who, &sel).await {
             Ok(out) => return Some(out),
             Err(e) => (format!("call_tool failed: {e:#}"), true),
         },
