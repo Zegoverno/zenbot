@@ -55,6 +55,8 @@ export const app = $state({
   /** A one-line note at the bottom (cleared after a while), with an optional Undo. */
   notice: '',
   undo: null as null | (() => void),
+  /** The label of the notice's button (Undo unless the notice says otherwise). */
+  undoLabel: 'Undo',
   /** Sessions waiting on the owner, for the tab title. */
   waiting: 0,
   /** The open chat is working (the orb breathes). */
@@ -66,9 +68,10 @@ export const app = $state({
 });
 
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
-export function notice(text: string, ms = 6000, undo: (() => void) | null = null) {
+export function notice(text: string, ms = 6000, undo: (() => void) | null = null, label = 'Undo') {
   app.notice = text;
   app.undo = undo;
+  app.undoLabel = label;
   clearTimeout(noticeTimer);
   if (text) noticeTimer = setTimeout(() => ((app.notice = ''), (app.undo = null)), ms);
 }
