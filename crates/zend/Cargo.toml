@@ -20,6 +20,8 @@ futures-util = "0.3"
 reqwest13 = { package = "reqwest", version = "0.13", default-features = false }
 rmcp = { version = "3.13", default-features = false, features = ["client", "elicitation", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"] }
 htmd = "0.5"
+# Signs the client assertion of private_key_jwt (mcp/ext_auth.rs); already in the build through rustls.
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

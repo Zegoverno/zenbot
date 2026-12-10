@@ -87,6 +87,7 @@ use crate::tools;
 
 mod auth;
 mod connectors;
+mod ext_auth;
 mod login;
 mod runtime;
 
@@ -270,6 +271,9 @@ struct Shared {
     oversize: AtomicBool,
     /// Progress, tasks, addresses and subscriptions (runtime.rs).
     hub: runtime::Hub,
+    /// Extensions declared besides Tasks, set before connecting: the authorization grant the
+    /// server's `oauth` uses (ext_auth.rs).
+    extensions: std::sync::OnceLock<Vec<&'static str>>,
 }
 
 /// zenbot as an MCP client: what it offers a server and how it answers what the server asks.
@@ -299,6 +303,9 @@ impl ClientHandler for Client {
         let mut capabilities = ClientCapabilities::default();
         capabilities.elicitation = Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()).with_url(UrlElicitationCapability::new()));
         capabilities.extensions = Some(ExtensionCapabilities::from([(TASKS_EXTENSION_ID.to_string(), JsonObject::new())]));
+        for id in self.shared.extensions.get().into_iter().flatten() {
+            capabilities.extensions.get_or_insert_with(Default::default).insert((*id).to_string(), JsonObject::new());
+        }
         if self.sampling.is_some() {
             capabilities.sampling = Some(SamplingCapability::default());
         }
@@ -754,6 +761,7 @@ impl Server {
         E: std::error::Error + Send + Sync + 'static,
     {
         let _ = shared.hub.who.set(runtime::Who { server: self.cfg.name.clone(), sampling: sampling.clone(), timeout: self.cfg.timeout });
+        let _ = shared.extensions.set(self.cfg.oauth.as_ref().and_then(|o| o.grant.as_ref()).map(|g| g.extension()).into_iter().collect());
         let client = Client { server: self.cfg.name.clone(), sampling, timeout: self.cfg.timeout, shared: shared.clone() };
         let started = tokio::time::timeout(self.cfg.timeout, client.serve_with_lifecycle(transport, lifecycle())).await.map_err(|_| anyhow!("no answer within {}s", self.cfg.timeout.as_secs()))?;
         let service = started.map_err(|e| {
@@ -1511,6 +1519,43 @@ mod tests {
         assert_eq!(conn.protocol, "2026-07-28");
         assert_eq!(tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["echo"], "include applies");
         assert_eq!(echo(&server, &conn).await, "echo: hi");
+        task.abort();
+    }
+
+    /// A resource that asks for a token (401 with the metadata's address), an authorization server
+    /// that hands one to a client with a secret, and the fixture behind them.
+    #[tokio::test]
+    async fn a_client_credentials_server_is_reached_with_the_token_the_grant_fetched() {
+        use axum::{extract::Request, http::StatusCode, middleware::{self, Next}, response::IntoResponse, routing::{get, post}, Json};
+        use rmcp::transport::streamable_http_server::{session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService};
+        let service = StreamableHttpService::new(|| Ok(Fixture(false)), Arc::new(LocalSessionManager::default()), StreamableHttpServerConfig::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (meta, prm) = (json!({"issuer": base, "token_endpoint": format!("{base}/token"), "token_endpoint_auth_methods_supported": ["client_secret_post"]}),
+            json!({"resource": format!("{base}/mcp"), "authorization_servers": [base]}));
+        let challenge = format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"");
+        let gate = move |request: Request, next: Next| {
+            let challenge = challenge.clone();
+            async move {
+                if request.headers().get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer the-access-token") { return next.run(request).await; }
+                (StatusCode::UNAUTHORIZED, [("www-authenticate", challenge)]).into_response()
+            }
+        };
+        let app = axum::Router::new()
+            .nest_service("/mcp", service).layer(middleware::from_fn(gate))
+            .route("/.well-known/oauth-protected-resource/mcp", get(move || async move { Json(prm) }))
+            .route("/.well-known/oauth-authorization-server", get(move || async move { Json(meta) }))
+            .route("/token", post(|axum::Form(f): axum::Form<HashMap<String, String>>| async move {
+                if f.get("client_secret").map(String::as_str) == Some("s3cret") && f.get("grant_type").map(String::as_str) == Some("client_credentials") {
+                    Json(json!({"access_token": "the-access-token", "token_type": "Bearer", "expires_in": 3600})).into_response()
+                } else { StatusCode::BAD_REQUEST.into_response() }
+            }));
+        let task = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let server = server_for(json!({"url": format!("{base}/mcp"), "oauth": {"grant": "client_credentials", "client_id": "zen", "client_secret": "s3cret"}}));
+        let (conn, _) = server.connect().await.unwrap();
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+        let wrong = server_for(json!({"url": format!("{base}/mcp"), "oauth": {"grant": "client_credentials", "client_id": "zen", "client_secret": "nope"}}));
+        assert!(wrong.connect().await.is_err(), "a wrong secret gets no token and so no server");
         task.abort();
     }
 

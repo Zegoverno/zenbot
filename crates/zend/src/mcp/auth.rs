@@ -27,6 +27,9 @@ pub struct OAuthConfig {
     pub(super) client_secret: Option<String>,
     /// Scopes a login asks for when the server doesn't say.
     pub(super) scope: Option<String>,
+    /// `grant` set: client credentials or enterprise-managed authorization instead of a sign-in
+    /// (ext_auth.rs).
+    pub(super) grant: Option<super::ext_auth::Grant>,
 }
 
 /// An absolute https URL (http only on loopback), without credentials or a fragment.
@@ -40,6 +43,10 @@ pub(super) fn checked_url(text: &str, what: &str) -> Result<reqwest::Url> {
 
 impl OAuthConfig {
     pub fn parse(value: &Value, allow: &[String], missing: &mut Vec<String>) -> Result<Self> {
+        let grant = {
+            let missing = std::cell::RefCell::new(&mut *missing);
+            super::ext_auth::parse(value, &|s: &str| super::expand(s, allow, &mut missing.borrow_mut()))?
+        };
         let mut field = |key: &str| value[key].as_str().map(|s| super::expand(s, allow, missing)).filter(|s| !s.is_empty());
         let cfg = Self {
             token_url: field("token_url"),
@@ -47,6 +54,7 @@ impl OAuthConfig {
             refresh_token: field("refresh_token"),
             client_secret: field("client_secret"),
             scope: field("scope"),
+            grant,
         };
         if cfg.refresh_token.is_some() {
             let url = cfg.token_url.as_deref().context("oauth with a refresh_token needs token_url and client_id")?;
@@ -62,6 +70,11 @@ impl OAuthConfig {
 #[derive(Clone)]
 pub(super) struct Token {
     value: Value,
+}
+
+impl Token {
+    pub(super) fn new(value: Value) -> Self { Self { value } }
+    pub(super) fn value(&self) -> &Value { &self.value }
 }
 
 pub(crate) fn directory() -> PathBuf { crate::zen_home().join("mcp-auth") }
@@ -129,6 +142,9 @@ pub(super) fn login_hint(server: &str) -> String {
 /// seconds of expiring; None when the server has no OAuth. All reads and writes are under the
 /// server's mutex.
 pub(super) async fn bearer(cfg: Option<&OAuthConfig>, server: &str, resource: &str, state: &Mutex<Option<Token>>) -> Result<Option<String>> {
+    if let Some(grant) = cfg.and_then(|c| c.grant.as_ref()) {
+        return super::ext_auth::bearer(grant, server, resource, state).await.map(Some);
+    }
     let mut state = state.lock().await;
     if state.is_none() {
         if let Some(value) = load(server)?.filter(|v| binding_matches(v, cfg, resource)) {
