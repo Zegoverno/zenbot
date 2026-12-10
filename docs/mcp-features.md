@@ -49,7 +49,7 @@ what that work had committed when this table was written.
 | Client ID Metadata Documents (the current registration mechanism) | done | Used when the authorization server supports them and zenbot has a public https address for its document (`oauth.client_metadata_url`, or `ZEN_MCP_CLIENT_METADATA_URL` for all); the kernel serves it, unauthenticated, at `/mcp/client-metadata.json`. Order: a client in `mcp.json`, one an earlier login registered, the document, dynamic registration. |
 | Dynamic Client Registration (deprecated, kept as the fallback) | done | Not extended. |
 | Credentials bound to the issuer that issued them | partial (*other work*) | A login's client is reused only for the same issuer; tokens are bound to the server's URL. |
-| Scope step-up on `403 insufficient_scope` | not done | The owner signs in again. |
+| Scope step-up on `403 insufficient_scope` | partial | The call fails saying the server needs more access and to run `zen mcp login <name>`; the scope it named is kept, and the next login asks for the old scopes plus it. Not automatic: the owner signs in again. |
 | Token refresh, rotated refresh tokens persisted before use | done | `mcp/auth.rs`. |
 
 ## Official extensions

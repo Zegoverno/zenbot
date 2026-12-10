@@ -480,6 +480,15 @@ impl ZenHttp {
                     None => Err(StreamableHttpError::AuthRequired(challenge)),
                 }
             }
+            // 403 insufficient_scope: no retry can help; the next login asks for what's missing.
+            Err(StreamableHttpError::InsufficientScope(e)) if login::challenge_param(&e.www_authenticate_header, "error").as_deref() == Some("insufficient_scope") => {
+                let scope = login::challenge_param(&e.www_authenticate_header, "scope");
+                if let Some(scope) = &scope {
+                    if let Err(note) = auth::note_required_scope(&self.name, scope) { tracing::warn!("MCP `{}`: couldn't keep the required scope: {note:#}", self.name); }
+                }
+                let grant = self.oauth.as_ref().is_some_and(|o| o.grant.is_some());
+                Err(StreamableHttpError::UnexpectedServerResponse(auth::step_up_message(&self.name, scope.as_deref(), grant).into()))
+            }
             other => other,
         }
     }
@@ -1588,6 +1597,26 @@ mod tests {
         assert_eq!(echo(&server, &conn).await, "echo: hi");
         let wrong = server_for(json!({"url": format!("{base}/mcp"), "oauth": {"grant": "client_credentials", "client_id": "zen", "client_secret": "nope"}}));
         assert!(wrong.connect().await.is_err(), "a wrong secret gets no token and so no server");
+        task.abort();
+    }
+
+    /// A 403 `insufficient_scope` fails the call with what to do, and keeps the scope for the next login.
+    #[tokio::test]
+    async fn a_403_insufficient_scope_says_how_to_sign_in_again_and_keeps_the_scope() {
+        use axum::{http::StatusCode, response::IntoResponse};
+        let app = axum::Router::new().fallback(|| async {
+            (StatusCode::FORBIDDEN, [("www-authenticate", r#"Bearer error="insufficient_scope", scope="files:read files:write""#)]).into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let (configs, problems) = parse_config(&json!({"mcpServers":{"stepup-http": {"url": url}}}).to_string());
+        assert!(problems.is_empty(), "{problems:?}");
+        let server = Server { cfg: configs[0].clone(), agent: None, state: Mutex::default(), auth: Arc::default() };
+        let error = format!("{:#}", server.connect().await.err().expect("refused"));
+        assert!(error.contains("needs more access") && error.contains("files:write") && error.contains("zen mcp login stepup-http"), "{error}");
+        assert_eq!(auth::required_scope("stepup-http").as_deref(), Some("files:read files:write"));
+        let _ = std::fs::remove_file(auth::directory().join("stepup-http.scope"));
         task.abort();
     }
 

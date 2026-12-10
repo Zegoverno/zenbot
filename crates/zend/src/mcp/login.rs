@@ -11,7 +11,8 @@
 //! supports Client ID Metadata Documents and zenbot has a public https address for its own
 //! (`oauth.client_metadata_url` or `ZEN_MCP_CLIENT_METADATA_URL`, served at `DOCUMENT_PATH`), that
 //! address is the client id and registration is skipped. A server that signs in by `oauth.grant`
-//! has no login. Authorization code with PKCE and
+//! has no login. After a `403 insufficient_scope` the next login also asks for the scope the server
+//! named (auth.rs keeps it until a login grants it). Authorization code with PKCE and
 //! the resource indicator (RFC 8707); the returned `iss` is checked (RFC 9207). The resulting
 //! credentials are stored by auth.rs, bound to the server's URL.
 //!
@@ -65,7 +66,7 @@ async fn get_json(url: &reqwest::Url) -> Result<Option<Value>> {
 }
 
 /// `key="value"` from a WWW-Authenticate header.
-fn challenge_param(header: &str, key: &str) -> Option<String> {
+pub(super) fn challenge_param(header: &str, key: &str) -> Option<String> {
     let at = header.find(&format!("{key}=\""))? + key.len() + 2;
     let end = header[at..].find('"')?;
     Some(header[at..at + end].to_string())
@@ -215,9 +216,13 @@ async fn start_with(cfg: &super::ServerConfig, kernel_wide_metadata_url: Option<
                 reqwest::Url::parse(&issuer).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or(issuer.clone())),
         },
     };
-    let scope = challenge_scope.or(oauth.and_then(|o| o.scope.clone())).or_else(|| {
+    let mut scope = challenge_scope.or(oauth.and_then(|o| o.scope.clone())).or_else(|| {
         prm["scopes_supported"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty())
     });
+    // Step-up: a 403 told us what the server needs; ask for it on top of what was granted before.
+    if let Some(required) = auth::required_scope(server) {
+        scope = Some(auth::scope_union(&[&auth::granted_scope(server).unwrap_or_default(), scope.as_deref().unwrap_or(""), &required]));
+    }
     let (verifier, state) = (random(), uuid::Uuid::new_v4().simple().to_string());
     let mut authorize = auth::checked_url(meta["authorization_endpoint"].as_str().unwrap_or(""), "authorization_endpoint")?;
     {
@@ -282,6 +287,7 @@ pub(crate) async fn finish(flow_id: &str, pasted: &str) -> Result<Value> {
     let refresh = result["refresh_token"].as_str().filter(|s| !s.is_empty());
     if let Some(r) = refresh { value["refresh_token"] = json!(r); }
     auth::save(&flow.server, &value)?;
+    auth::scope_granted(&flow.server, value["scope"].as_str().unwrap_or(""));
     super::signed_in(&flow.server).await;
     Ok(json!({ "server": flow.server, "expires_at": expires_at, "renews": refresh.is_some() }))
 }
@@ -329,6 +335,10 @@ mod tests {
         url.query_pairs().find(|(k, _)| k == "client_id").unwrap().1.into_owned()
     }
 
+    fn scope_of(started: &Value) -> Option<String> {
+        reqwest::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "scope").map(|(_, v)| v.into_owned())
+    }
+
     const DOCUMENT_URL: &str = "https://zen.example.com/mcp/client-metadata.json";
 
     #[tokio::test]
@@ -360,6 +370,23 @@ mod tests {
             "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "none", "application_type": "native"}));
         assert!(document_for(["https://zen.example.com/elsewhere.json".to_string(), "http://zen.example.com/mcp/client-metadata.json".to_string()]).is_none(), "its own address, over https");
         assert_eq!(document_for(["not a url".to_string(), DOCUMENT_URL.to_string()]).unwrap()["client_id"], DOCUMENT_URL);
+    }
+
+    #[tokio::test]
+    async fn a_step_up_login_asks_for_the_old_and_the_required_scopes() {
+        let (base, task) = stand_in(false).await;
+        let cfg = config("stepup-login", &base, json!({}));
+        assert_eq!(scope_of(&start_with(&cfg, None).await.unwrap()).as_deref(), Some("files:read"));
+        auth::save("stepup-login", &json!({"login": true, "resource": format!("{base}/mcp"), "issuer": base, "scope": "files:read mail:read", "access_token": "t", "expires_at": 1})).unwrap();
+        auth::note_required_scope("stepup-login", "files:write mail:read").unwrap();
+        assert_eq!(scope_of(&start_with(&cfg, None).await.unwrap()).as_deref(), Some("files:read mail:read files:write"));
+        // Until a login grants it, it stays asked for; once granted, it's forgotten.
+        auth::scope_granted("stepup-login", "files:read");
+        assert!(auth::required_scope("stepup-login").is_some());
+        auth::scope_granted("stepup-login", "files:read files:write mail:read");
+        assert!(auth::required_scope("stepup-login").is_none());
+        let _ = std::fs::remove_file(auth::directory().join("stepup-login.json"));
+        task.abort();
     }
 
     #[tokio::test]

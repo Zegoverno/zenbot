@@ -147,6 +147,58 @@ pub(super) fn registration(server: &str, issuer: &str) -> Option<(String, Option
     Some((value["client_id"].as_str()?.to_string(), value["client_secret"].as_str().map(String::from)))
 }
 
+/// Scope lists (space separated) joined without repeats, in order.
+pub(super) fn scope_union(lists: &[&str]) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for s in lists.iter().flat_map(|l| l.split_whitespace()) {
+        if !out.contains(&s) { out.push(s); }
+    }
+    out.join(" ")
+}
+
+fn required_path(server: &str) -> PathBuf { directory().join(format!("{server}.scope")) }
+
+/// The scope a server asked for on a `403 insufficient_scope` and no login has granted yet.
+pub(super) fn required_scope(server: &str) -> Option<String> {
+    std::fs::read_to_string(required_path(server)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.len() <= 4096)
+}
+
+/// Remember what the server needs on top of what was asked before: the next login requests it.
+pub(super) fn note_required_scope(server: &str, scope: &str) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::io::Write;
+    let all = scope_union(&[&required_scope(server).unwrap_or_default(), scope]);
+    let dir = directory();
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    anyhow::ensure!(!std::fs::symlink_metadata(&dir)?.file_type().is_symlink(), "OAuth credential directory must not be a symlink");
+    let _ = std::fs::remove_file(required_path(server));
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(required_path(server))?.write_all(all.as_bytes())?;
+    Ok(())
+}
+
+/// A login granted `granted`: the required scope is met, or what is left of it stays asked for.
+pub(super) fn scope_granted(server: &str, granted: &str) {
+    let Some(required) = required_scope(server) else { return };
+    if required.split_whitespace().all(|s| granted.split_whitespace().any(|g| g == s)) {
+        let _ = std::fs::remove_file(required_path(server));
+    }
+}
+
+/// The scope the server's stored login was granted.
+pub(super) fn granted_scope(server: &str) -> Option<String> {
+    load(server).ok()??["scope"].as_str().map(String::from)
+}
+
+/// The error for a `403 insufficient_scope`: what the server needs and how to ask for it.
+pub(super) fn step_up_message(server: &str, scope: Option<&str>, grant: bool) -> String {
+    let needs = scope.map(|s| format!(" (scope: {s})")).unwrap_or_default();
+    if grant {
+        format!("the server needs more access{needs} than this connector's `oauth` grants; add it to `oauth.scope` in mcp.json")
+    } else {
+        format!("the server needs more access{needs} than this sign-in gave; the next sign-in asks for it: {}", login_hint(server))
+    }
+}
+
 /// The hint every "needs sign-in" error carries.
 pub(super) fn login_hint(server: &str) -> String {
     format!("sign in with `zen mcp login {server}` (or /mcp login {server} in zen)")
