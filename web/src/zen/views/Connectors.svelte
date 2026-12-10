@@ -7,7 +7,7 @@
   // mcp.json by hand, never from the page. All of it is the kernel's: /api/mcp/servers…
   import { onMount } from 'svelte';
   import { onTopic } from '../events.svelte.ts';
-  import { mcpApi, zen, type Connector, type ConnectorDetail } from '../api.ts';
+  import { mcpApi, zen, type CatalogServer, type CatalogSkill, type Connector, type ConnectorDetail } from '../api.ts';
   import { notice } from '../app.svelte.ts';
 
   let list = $state<Connector[] | null>(null);
@@ -19,6 +19,9 @@
   let open = $state<string | null>(null);
   let detail = $state<ConnectorDetail | null>(null);
   let loading = $state(false);
+  /** What the open connector offers besides tools (GET /api/mcp/catalog: prompts, resources, skills). */
+  let catalog = $state<CatalogServer | null>(null);
+  let cataloging = $state(false);
   let confirmRemove = $state<string | null>(null);
   let flow = $state<{ server: string; id: string; link: string; redirect: string; callback: string; busy: boolean; error: string } | null>(null);
 
@@ -31,14 +34,34 @@
     } catch (e) { listError = (e as Error).message; }
   }
   async function show(name: string | null) {
-    open = name; detail = null; flow = null; confirmRemove = null;
+    open = name; detail = null; flow = null; confirmRemove = null; catalog = null;
     if (!name) return;
+    void loadCatalog(name);
     loading = true;
     try { const d = await mcpApi.detail(name); if (open === name) detail = d; }
     catch (e) { if (open === name) detail = { name, tools: [], login: null, error: (e as Error).message }; }
     finally { loading = false; }
     void load();
   }
+  async function loadCatalog(name: string) {
+    cataloging = true;
+    try { const r = await mcpApi.catalog(); if (open === name) catalog = r.servers.find((x) => x.name === name) ?? null; }
+    catch (e) { if (open === name) catalog = { name, error: (e as Error).message, prompts: [], resources: [], templates: [], skills: [], completions: false }; }
+    finally { if (open === name) cataloging = false; }
+  }
+  /** A skill's switch is the owner's approval: an agent loads only an approved skill whose files are the ones shown. */
+  async function approve(sk: CatalogSkill, approved: boolean) {
+    if (!open || !catalog) return;
+    const name = open;
+    try {
+      await mcpApi.approveSkill(name, sk.uri, approved, approved ? sk.set : null);
+      if (catalog?.name === name) catalog.skills = catalog.skills.map((x) => (x.uri === sk.uri ? { ...x, approval: approved ? 'approved' : 'none' } : x));
+    } catch (e) {
+      notice(`couldn't ${approved ? 'approve' : 'revoke'} ${sk.name}: ${(e as Error).message}`);
+      void loadCatalog(name);
+    }
+  }
+  const size = (n: number | null) => (n === null ? '' : n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`);
   async function add(ev: Event) {
     ev.preventDefault();
     if (!url.trim() || adding) return;
@@ -143,7 +166,52 @@
                   {/each}
                 </ul>
               {:else if !loading}<p class="hint">This server lists no tools.</p>{/if}
-              {#if detail.prompts || detail.resources}<p class="hint">Also offers {[detail.prompts && 'prompts', detail.resources && 'resources'].filter(Boolean).join(' and ')}, which agents can use.</p>{/if}
+              {#if cataloging}<p class="hint">Looking for prompts, resources and skills…</p>{/if}
+              {#if catalog}
+                <div class="cat" data-catalog={catalog.name}>
+                  {#if catalog.error}<p class="hint err">{catalog.error}</p>{/if}
+                  {#each catalog.problems ?? [] as p (p)}<p class="hint err">{p}</p>{/each}
+                  {#if catalog.prompts.length}
+                    <h4>Prompts <small>{catalog.prompts.length} · pick one from the chat's connector button</small></h4>
+                    <ul class="tools" data-catalog-prompts>
+                      {#each catalog.prompts as p (p.name)}
+                        <li data-prompt={p.name}><div class="cm"><b>{p.title || p.name}{#if p.title && p.title !== p.name}<small>{p.name}</small>{/if}
+                          {#each p.arguments as a (a.name)}<i class="b" title={a.description ?? ''}>{a.name}{a.required ? ' *' : ''}</i>{/each}</b>
+                          {#if p.description}<span>{p.description}</span>{/if}</div></li>
+                      {/each}
+                    </ul>
+                  {/if}
+                  {#if catalog.resources.length || catalog.templates.length}
+                    <h4>Resources <small>{catalog.resources.length + catalog.templates.length}{catalog.completions ? ' · arguments complete as you type' : ''}</small></h4>
+                    <ul class="tools" data-catalog-resources>
+                      {#each catalog.resources as r (r.uri)}
+                        <li data-resource={r.uri}><div class="cm"><b>{r.title || r.name || r.uri}{#if r.mimeType}<i class="b">{r.mimeType}</i>{/if}{#if r.size}<i class="b">{size(r.size)}</i>{/if}</b>
+                          <span class="mono">{r.uri}</span>{#if r.description}<span>{r.description}</span>{/if}</div></li>
+                      {/each}
+                      {#each catalog.templates as t (t.uriTemplate)}
+                        <li data-template={t.uriTemplate}><div class="cm"><b>{t.title || t.name || t.uriTemplate}<i class="b">template</i>{#each t.variables as v (v)}<i class="b">{v}</i>{/each}</b>
+                          <span class="mono">{t.uriTemplate}</span>{#if t.description}<span>{t.description}</span>{/if}</div></li>
+                      {/each}
+                    </ul>
+                  {/if}
+                  {#if catalog.skills.length}
+                    <h4>Skills <small>{catalog.skills.length} · agents load only the ones you approve</small></h4>
+                    <ul class="tools" data-catalog-skills>
+                      {#each catalog.skills as sk (sk.uri)}
+                        <li data-skill={sk.name} data-approval={sk.approval} class:off={sk.approval !== 'approved'}>
+                          <div class="cm"><b>{sk.name}
+                            {#if sk.files !== null}<i class="b">{sk.files} file{sk.files === 1 ? '' : 's'}{sk.bytes !== null ? `, ${size(sk.bytes)}` : ''}</i>{/if}
+                            {#if sk.approval === 'changed'}<i class="b w">files changed: approve again</i>{/if}
+                            {#if sk.asks_allowed_tools}<i class="b" title="The skill asks to use tools without asking you. zenbot ignores that.">asks for tools: ignored</i>{/if}</b>
+                            <span>{sk.description}</span></div>
+                          {#if sk.approval === 'dynamic'}<i class="b w" title="Its files are made on request, so there is nothing to approve">can't be approved</i>
+                          {:else}<button class="sw" class:on={sk.approval === 'approved'} role="switch" aria-checked={sk.approval === 'approved'} aria-label="{sk.name} {sk.approval === 'approved' ? 'approved' : 'not approved'}" onclick={() => approve(sk, sk.approval !== 'approved')}><i></i></button>{/if}
+                        </li>
+                      {/each}
+                    </ul>
+                  {/if}
+                </div>
+              {/if}
             {/if}
             <div class="acts rm">
               {#if confirmRemove === c.name}
@@ -194,6 +262,10 @@
   .sw i { position: absolute; top: 2.5px; left: 2.5px; width: 16px; height: 16px; border-radius: 50%; background: var(--paper); box-shadow: 0 1px 2px var(--shadow); transition: transform 0.15s; }
   .sw.on { background: var(--accent); }
   .sw.on i { transform: translateX(15px); }
+  .cat { display: flex; flex-direction: column; gap: 8px; }
+  .cat h4 { margin: 4px 0 0; font-size: 12.5px; font-weight: 600; }
+  .cat h4 small { font-weight: 400; color: var(--dim); font-size: 12px; margin-left: 4px; }
+  .mono { font-family: var(--mono); font-size: 11.5px !important; }
   .acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .paste { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .paste .hint { flex-basis: 100%; margin: 0; }
