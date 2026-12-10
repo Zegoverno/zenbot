@@ -13,6 +13,12 @@ describe('kernel proxy', () => {
     for (const route of ['prompt-files/SOUL.md','prompt-files/../token','tasks/../token']) expect(allowed('PUT',route)).toBe(false);
   });
 
+  it('reaches the connector catalog, prompts, resources, completion, skill approval and pending answers', () => {
+    for (const [m, route] of [['GET','mcp/catalog'],['GET','mcp/pending'],['POST','mcp/servers/weather/prompts/get'],['POST','mcp/servers/weather/resources/read'],['POST','mcp/servers/weather/complete'],['PUT','mcp/servers/weather/skills/approval'],['POST','mcp/pending/3f2c-91ab']]) expect(allowed(m, route), `${m} ${route}`).toBe(true);
+    // skills/load stays the agent's and the terminal's: the page only approves.
+    for (const [m, route] of [['POST','mcp/catalog'],['GET','mcp/servers/weather/prompts/get'],['POST','mcp/servers/weather/skills/load'],['POST','mcp/servers/a/b/complete'],['POST','mcp/servers/../prompts/get'],['PUT','mcp/pending/abc'],['GET','mcp/pending/abc'],['POST','mcp/pending'],['POST','mcp/pending/a/b'],['DELETE','mcp/servers/weather/skills/approval']]) expect(allowed(m, route), `${m} ${route}`).toBe(false);
+  });
+
   it('reaches the connectors\' routes and nothing around them', () => {
     for (const [m, route] of [['GET','mcp/servers'],['POST','mcp/servers'],['POST','mcp/discover'],['GET','mcp/servers/weather'],['DELETE','mcp/servers/weather'],['PUT','mcp/servers/weather/tools/get%20forecast'],['GET','mcp/servers/weather/resource'],['POST','mcp/servers/weather/call']]) expect(allowed(m, route), `${m} ${route}`).toBe(true);
     for (const [m, route] of [['GET','mcp/discover'],['PUT','mcp/servers'],['PATCH','mcp/servers/weather'],['GET','mcp/servers/../token'],['GET','mcp/servers/a/b/resource'],['PUT','mcp/servers/weather/tools/a/b'],['PUT','mcp/servers/weather/tools/..'],['DELETE','mcp/servers'],['POST','mcp/servers/weather/resource']]) expect(allowed(m, route), `${m} ${route}`).toBe(false);

@@ -77,6 +77,12 @@ const ROUTES: [string, RegExp][] = [
   ['PUT', new RegExp(`^mcp/servers/${SERVER}/tools/${TOOL}$`)],
   ['GET', new RegExp(`^mcp/servers/${SERVER}/resource$`)],
   ['POST', new RegExp(`^mcp/servers/${SERVER}/call$`)],
+  // What the chat and Settings show of a connector (mcp/catalog.rs, mcp_interaction.rs): its prompts,
+  // resources and skills, argument completion, skill approval, and the owner's answer to a pending request.
+  ['GET', /^mcp\/catalog$/],
+  ['POST', new RegExp(`^mcp/servers/${SERVER}/(prompts/get|resources/read|complete)$`)],
+  ['PUT', new RegExp(`^mcp/servers/${SERVER}/skills/approval$`)],
+  ['POST', new RegExp(`^mcp/pending/${ID}$`)],
   ['GET', /^plugins(\/marketplace)?$/],
   ['PUT', /^plugins\/defaults$/],
   ['POST', /^plugins\/install$/],
