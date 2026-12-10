@@ -118,3 +118,11 @@ export function validKeyEvent(params: unknown): ForwardedKey | null {
   for (const f of [ctrl, meta, alt, shift, typing]) if (f !== undefined && typeof f !== 'boolean') return null;
   return { key, code: (code as string | undefined) ?? '', ctrlKey: ctrl === true, metaKey: meta === true, altKey: alt === true, shiftKey: shift === true, typing: typing === true };
 }
+
+/** A tool result as an app's SDK accepts it: a field that is null (cards stored before the kernel left
+ * them out) is dropped, since the apps' own schemas take an object or nothing. */
+export function plainResult<T extends Record<string, unknown>>(result: T): T {
+  const out: Record<string, unknown> = { ...result };
+  for (const k of ['structuredContent', '_meta']) if (out[k] === null) delete out[k];
+  return out as T;
+}

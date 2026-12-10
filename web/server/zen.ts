@@ -36,6 +36,9 @@ const NAME = '[A-Za-z0-9._-]{1,80}';
 const AGENT = '[a-z][a-z0-9-]{0,31}';
 /** A plugin's name, as the kernel takes it (plugins.rs). */
 const PLUGIN = '[a-z0-9-]{2,40}';
+/** A connector's name and one of its tools' names (mcp/connectors.rs; the tool is percent-encoded here). */
+const SERVER = '[A-Za-z0-9_-]{1,40}';
+const TOOL = '(?!\\.+$)[A-Za-z0-9%._~-]{1,300}';
 /** Method and route (after `/api/`) the page may reach. */
 const ROUTES: [string, RegExp][] = [
   ['GET', /^(prefs|ideas|tasks\/meta|prompt-files\/USER\.md)$/],
@@ -65,6 +68,21 @@ const ROUTES: [string, RegExp][] = [
   ['DELETE', new RegExp(`^agents/${AGENT}$`)],
   // Plugins (ADR 0001, Host API): the list, the marketplace, installs, and each plugin's UI
   // resources and tool calls (the kernel checks the URI and the tool belong to that plugin).
+  // Connectors (ADR 0004): remote MCP servers, their tool switches, and their apps' resources and calls.
+  ['GET', /^mcp\/servers$/],
+  ['POST', /^mcp\/servers$/],
+  ['POST', /^mcp\/discover$/],
+  ['GET', new RegExp(`^mcp/servers/${SERVER}$`)],
+  ['DELETE', new RegExp(`^mcp/servers/${SERVER}$`)],
+  ['PUT', new RegExp(`^mcp/servers/${SERVER}/tools/${TOOL}$`)],
+  ['GET', new RegExp(`^mcp/servers/${SERVER}/resource$`)],
+  ['POST', new RegExp(`^mcp/servers/${SERVER}/call$`)],
+  // What the chat and Settings show of a connector (mcp/catalog.rs, mcp_interaction.rs): its prompts,
+  // resources and skills, argument completion, skill approval, and the owner's answer to a pending request.
+  ['GET', /^mcp\/catalog$/],
+  ['POST', new RegExp(`^mcp/servers/${SERVER}/(prompts/get|resources/read|complete)$`)],
+  ['PUT', new RegExp(`^mcp/servers/${SERVER}/skills/approval$`)],
+  ['POST', new RegExp(`^mcp/pending/${ID}$`)],
   ['GET', /^plugins(\/marketplace)?$/],
   ['PUT', /^plugins\/defaults$/],
   ['POST', /^plugins\/install$/],

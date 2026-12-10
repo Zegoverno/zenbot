@@ -1,9 +1,11 @@
-//! OAuth bearer tokens for remote MCP servers, from one of two sources:
+//! OAuth bearer tokens for remote MCP servers, from one of three sources:
 //! - **login** (`zen mcp login <server>`, login.rs): the owner signed in through a browser; the
 //!   credentials (issuer, token endpoint, client, tokens) are bound to the server's URL as the
 //!   protected resource, and a changed URL needs a new login;
 //! - **provisioned**: `oauth` in mcp.json names `token_url`, `client_id` and a `refresh_token` the
 //!   owner obtained elsewhere; the stored state is bound to those three.
+//! - **grant** (`oauth.grant`, ext_auth.rs): client credentials or enterprise-managed authorization,
+//!   fetched without a person and kept in memory only.
 //!
 //! Either is refreshed here when it expires, rotated refresh tokens are persisted before the access
 //! token is used, and nothing follows redirects or reports an endpoint's body (it can reflect the
@@ -27,6 +29,12 @@ pub struct OAuthConfig {
     pub(super) client_secret: Option<String>,
     /// Scopes a login asks for when the server doesn't say.
     pub(super) scope: Option<String>,
+    /// A public https address serving zenbot's client metadata document (login.rs): with an
+    /// authorization server that accepts those, it is the client id (no registration).
+    pub(super) client_metadata_url: Option<String>,
+    /// `grant` set: client credentials or enterprise-managed authorization instead of a sign-in
+    /// (ext_auth.rs).
+    pub(super) grant: Option<super::ext_auth::Grant>,
 }
 
 /// An absolute https URL (http only on loopback), without credentials or a fragment.
@@ -38,8 +46,19 @@ pub(super) fn checked_url(text: &str, what: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+/// A client metadata document's address: https with a path (the authorization server fetches it).
+pub(super) fn client_metadata_address(text: &str, what: &str) -> Result<reqwest::Url> {
+    let url = checked_url(text, what)?;
+    anyhow::ensure!(url.scheme() == "https" && url.path() != "/", "{what} must be an https address with a path");
+    Ok(url)
+}
+
 impl OAuthConfig {
     pub fn parse(value: &Value, allow: &[String], missing: &mut Vec<String>) -> Result<Self> {
+        let grant = {
+            let missing = std::cell::RefCell::new(&mut *missing);
+            super::ext_auth::parse(value, &|s: &str| super::expand(s, allow, &mut missing.borrow_mut()))?
+        };
         let mut field = |key: &str| value[key].as_str().map(|s| super::expand(s, allow, missing)).filter(|s| !s.is_empty());
         let cfg = Self {
             token_url: field("token_url"),
@@ -47,7 +66,10 @@ impl OAuthConfig {
             refresh_token: field("refresh_token"),
             client_secret: field("client_secret"),
             scope: field("scope"),
+            client_metadata_url: field("client_metadata_url"),
+            grant,
         };
+        if let Some(url) = &cfg.client_metadata_url { client_metadata_address(url, "oauth.client_metadata_url")?; }
         if cfg.refresh_token.is_some() {
             let url = cfg.token_url.as_deref().context("oauth with a refresh_token needs token_url and client_id")?;
             checked_url(url, "oauth.token_url")?;
@@ -62,6 +84,11 @@ impl OAuthConfig {
 #[derive(Clone)]
 pub(super) struct Token {
     value: Value,
+}
+
+impl Token {
+    pub(super) fn new(value: Value) -> Self { Self { value } }
+    pub(super) fn value(&self) -> &Value { &self.value }
 }
 
 pub(crate) fn directory() -> PathBuf { crate::zen_home().join("mcp-auth") }
@@ -120,6 +147,58 @@ pub(super) fn registration(server: &str, issuer: &str) -> Option<(String, Option
     Some((value["client_id"].as_str()?.to_string(), value["client_secret"].as_str().map(String::from)))
 }
 
+/// Scope lists (space separated) joined without repeats, in order.
+pub(super) fn scope_union(lists: &[&str]) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for s in lists.iter().flat_map(|l| l.split_whitespace()) {
+        if !out.contains(&s) { out.push(s); }
+    }
+    out.join(" ")
+}
+
+fn required_path(server: &str) -> PathBuf { directory().join(format!("{server}.scope")) }
+
+/// The scope a server asked for on a `403 insufficient_scope` and no login has granted yet.
+pub(super) fn required_scope(server: &str) -> Option<String> {
+    std::fs::read_to_string(required_path(server)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.len() <= 4096)
+}
+
+/// Remember what the server needs on top of what was asked before: the next login requests it.
+pub(super) fn note_required_scope(server: &str, scope: &str) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::io::Write;
+    let all = scope_union(&[&required_scope(server).unwrap_or_default(), scope]);
+    let dir = directory();
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    anyhow::ensure!(!std::fs::symlink_metadata(&dir)?.file_type().is_symlink(), "OAuth credential directory must not be a symlink");
+    let _ = std::fs::remove_file(required_path(server));
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(required_path(server))?.write_all(all.as_bytes())?;
+    Ok(())
+}
+
+/// A login granted `granted`: the required scope is met, or what is left of it stays asked for.
+pub(super) fn scope_granted(server: &str, granted: &str) {
+    let Some(required) = required_scope(server) else { return };
+    if required.split_whitespace().all(|s| granted.split_whitespace().any(|g| g == s)) {
+        let _ = std::fs::remove_file(required_path(server));
+    }
+}
+
+/// The scope the server's stored login was granted.
+pub(super) fn granted_scope(server: &str) -> Option<String> {
+    load(server).ok()??["scope"].as_str().map(String::from)
+}
+
+/// The error for a `403 insufficient_scope`: what the server needs and how to ask for it.
+pub(super) fn step_up_message(server: &str, scope: Option<&str>, grant: bool) -> String {
+    let needs = scope.map(|s| format!(" (scope: {s})")).unwrap_or_default();
+    if grant {
+        format!("the server needs more access{needs} than this connector's `oauth` grants; add it to `oauth.scope` in mcp.json")
+    } else {
+        format!("the server needs more access{needs} than this sign-in gave; the next sign-in asks for it: {}", login_hint(server))
+    }
+}
+
 /// The hint every "needs sign-in" error carries.
 pub(super) fn login_hint(server: &str) -> String {
     format!("sign in with `zen mcp login {server}` (or /mcp login {server} in zen)")
@@ -129,6 +208,9 @@ pub(super) fn login_hint(server: &str) -> String {
 /// seconds of expiring; None when the server has no OAuth. All reads and writes are under the
 /// server's mutex.
 pub(super) async fn bearer(cfg: Option<&OAuthConfig>, server: &str, resource: &str, state: &Mutex<Option<Token>>) -> Result<Option<String>> {
+    if let Some(grant) = cfg.and_then(|c| c.grant.as_ref()) {
+        return super::ext_auth::bearer(grant, server, resource, state).await.map(Some);
+    }
     let mut state = state.lock().await;
     if state.is_none() {
         if let Some(value) = load(server)?.filter(|v| binding_matches(v, cfg, resource)) {

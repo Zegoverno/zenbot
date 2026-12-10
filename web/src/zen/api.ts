@@ -155,6 +155,9 @@ export type ZenEvent =
   | { type: 'status'; text: string }
   | { type: 'queue'; items: QueuedPrompt[] }
   | { type: 'questions'; questions: { question: string; options: string[] }[] }
+  | { type: 'mcp_progress'; server: string; tool: string; progress: number; total?: number; message?: string }
+  | { type: 'mcp_task'; server: string; tool: string; task_id: string; status: string; message?: string }
+  | { type: 'mcp_elicitation_complete'; server: string; elicitation_id: string }
   | { type: 'error'; error: string }
   | { type: 'resync'; skipped: number; busy: boolean };
 
@@ -224,8 +227,9 @@ export interface MarketEntry {
 export type Install = { needs_approval: true; permissions: string[] } | Plugin;
 /** An MCP `CallToolResult`. */
 export interface ToolResult { content?: { type: string; text?: string }[]; structuredContent?: Record<string, unknown>; isError?: boolean; _meta?: Record<string, unknown>; [k: string]: unknown }
-/** The MCP App an agent's tool call opened: drawn inline in the chat, where the call is. */
-export interface AppCard { plugin: string; tool: string; uri: string; arguments: Record<string, unknown>; result: ToolResult }
+/** The MCP App an agent's tool call opened: drawn inline in the chat, where the call is. It is a
+ * plugin's (`plugin`) or a connector's (`server`), never both. */
+export interface AppCard { plugin?: string; server?: string; tool: string; uri: string; arguments: Record<string, unknown>; result: ToolResult }
 export interface UiResource { uri: string; mimeType?: string; text: string; _meta?: { ui?: { csp?: Csp; permissions?: Record<string, object> } } }
 export interface Csp { connectDomains?: string[]; resourceDomains?: string[]; frameDomains?: string[]; baseUriDomains?: string[] }
 
@@ -247,6 +251,46 @@ export const pluginApi = {
     call<UiResource>('GET', `/api/zen/plugins/${enc(name)}/resource?uri=${enc(uri)}${v ? `&v=${enc(v)}` : ''}`),
   call: (name: string, tool: string, args: Record<string, unknown>, session?: string | null) =>
     call<ToolResult>('POST', `/api/zen/plugins/${enc(name)}/call`, { tool, arguments: args, ...(session ? { session } : {}) }),
+};
+
+/** A connector (a remote MCP server of `mcp.json`) as the list shows it. */
+export interface Connector { name: string; kind: 'url' | 'command'; url: string | null; managed: boolean; login: string | null; protocol: string | null; tools: number | null; tools_on: number | null; error: string | null }
+export interface ConnectorTool { name: string; title?: string; description: string; read_only: boolean; destructive: boolean; on: boolean; set: boolean; app: string | null; app_only: boolean }
+export interface ConnectorDetail { name: string; tools: ConnectorTool[]; protocol?: string; prompts?: boolean; resources?: boolean; login: string | null; error: string | null }
+
+/** A connector's catalog (kernel mcp/catalog.rs): what its prompts, resources and skills offer. */
+export interface CatalogPrompt { name: string; title?: string | null; description?: string | null; arguments: { name: string; description?: string | null; required: boolean }[] }
+export interface CatalogResource { uri: string; name?: string | null; title?: string | null; description?: string | null; mimeType?: string | null; size?: number | null }
+export interface CatalogTemplate { uriTemplate: string; name?: string | null; title?: string | null; description?: string | null; mimeType?: string | null; variables: string[] }
+/** `approval`: `none` (not approved), `approved`, `changed` (its files changed since), `dynamic` (can't be approved). */
+export interface CatalogSkill { uri: string; name: string; description: string; files: number | null; bytes: number | null; dynamic: boolean; set: string | null; approval: 'none' | 'approved' | 'changed' | 'dynamic'; asks_allowed_tools: boolean; id: string }
+export interface CatalogServer { name: string; error: string | null; problems?: string[]; prompts: CatalogPrompt[]; resources: CatalogResource[]; templates: CatalogTemplate[]; skills: CatalogSkill[]; completions: boolean }
+/** A pending request from a connector, waiting for the owner (kernel mcp_interaction.rs). A `url` one carries the address to visit. */
+export interface McpPending { id: string; session: string; server: string; message: string; schema: Record<string, unknown>; mode: 'form' | 'url'; url?: string | null; created_at: string; expires_at: string }
+
+export const mcpApi = {
+  catalog: () => call<{ servers: CatalogServer[] }>('GET', '/api/zen/mcp/catalog'),
+  prompt: (name: string, prompt: string, args: Record<string, string>) =>
+    call<{ description?: string | null; text: string }>('POST', `/api/zen/mcp/servers/${enc(name)}/prompts/get`, { name: prompt, arguments: args }),
+  readResource: (name: string, b: { uri: string } | { template: string; arguments: Record<string, string> }) =>
+    call<{ uri: string; text: string }>('POST', `/api/zen/mcp/servers/${enc(name)}/resources/read`, b),
+  complete: (name: string, ref: { type: 'ref/prompt'; name: string } | { type: 'ref/resource'; uri: string }, argument: { name: string; value: string }, context: Record<string, string>) =>
+    call<{ supported: boolean; values: string[]; total: number | null; has_more: boolean }>('POST', `/api/zen/mcp/servers/${enc(name)}/complete`, { ref, argument, context }),
+  approveSkill: (name: string, uri: string, approved: boolean, set?: string | null) =>
+    call<{ approval: string }>('PUT', `/api/zen/mcp/servers/${enc(name)}/skills/approval`, { uri, approved, ...(set ? { set } : {}) }),
+  pending: () => call<{ requests: McpPending[] }>('GET', '/api/zen/mcp/pending'),
+  respond: (id: string, action: 'accept' | 'decline' | 'cancel', content?: Record<string, unknown>) =>
+    call<{ id: string; action: string }>('POST', `/api/zen/mcp/pending/${enc(id)}`, { action, ...(content ? { content } : {}) }),
+
+  list: () => call<{ servers: Connector[]; switches_damaged: boolean }>('GET', '/api/zen/mcp/servers'),
+  detail: (name: string) => call<ConnectorDetail>('GET', `/api/zen/mcp/servers/${enc(name)}`),
+  add: (url: string, name?: string) => call<{ name: string }>('POST', '/api/zen/mcp/servers', { url, ...(name ? { name } : {}) }),
+  remove: (name: string) => call<{ removed: string }>('DELETE', `/api/zen/mcp/servers/${enc(name)}`),
+  setTool: (name: string, tool: string, on: boolean) => call<{ on: boolean }>('PUT', `/api/zen/mcp/servers/${enc(name)}/tools/${enc(tool)}`, { on }),
+  /** An app's HTML: only a `ui://` URI that one of the connector's tools declares. */
+  resource: (name: string, uri: string) => call<UiResource>('GET', `/api/zen/mcp/servers/${enc(name)}/resource?uri=${enc(uri)}`),
+  call: (name: string, tool: string, args: Record<string, unknown>, session?: string | null) =>
+    call<ToolResult>('POST', `/api/zen/mcp/servers/${enc(name)}/call`, { tool, arguments: args, ...(session ? { session } : {}) }),
 };
 
 export const zen = {

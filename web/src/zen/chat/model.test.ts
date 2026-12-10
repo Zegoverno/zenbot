@@ -69,7 +69,32 @@ describe('an agent tool result with an MCP App', () => {
       expect(M.resultOf(message({ ui: bad })).ui, JSON.stringify(bad)).toBeUndefined();
     }
   });
+  it('keeps a connector\'s app: any ui://, named by its server and never also a plugin', () => {
+    const remote = { server: 'weather', tool: 'forecast', uri: 'ui://weather/app.html', arguments: {}, result: { structuredContent: { a: 1 } } };
+    expect(M.resultOf(message({ ui: remote })).ui).toEqual(remote);
+    for (const bad of [{ ...remote, uri: 'https://x.test/app' }, { ...remote, server: '../x' }, { ...remote, server: 3 }, { ...remote, plugin: 'fit' }, { ...remote, uri: 'ui://' + 'a'.repeat(600) }]) {
+      expect(M.resultOf(message({ ui: bad })).ui, JSON.stringify(bad)).toBeUndefined();
+    }
+  });
   it('shows no app for a failed call', () => {
     expect(M.resultOf(message({ ui, isError: true })).ui).toBeUndefined();
+  });
+});
+
+describe('MCP gauges', () => {
+  it('follows a call\'s progress and task, and tells the call it belongs to', () => {
+    let l: M.Gauge[] = [];
+    l = M.gaugeAfter(l, { type: 'mcp_progress', server: 'weather', tool: 'forecast', progress: 3, total: 10, message: 'Fetching' });
+    l = M.gaugeAfter(l, { type: 'mcp_task', server: 'weather', tool: 'forecast', task_id: 't1', status: 'input_required' });
+    l = M.gaugeAfter(l, { type: 'mcp_progress', server: 'weather', tool: 'forecast', progress: 4, total: 10 });
+    expect(l).toHaveLength(1);
+    expect(M.gaugeText(l[0])).toEqual({ text: '4 of 10', pct: 40, task: 'task input required' });
+    expect(M.gaugeOf(l[0], 'weather__forecast')).toBe(true);
+    expect(M.gaugeOf(l[0], 'mcp__weather__forecast')).toBe(true);
+    expect(M.gaugeOf(l[0], 'weather__other')).toBe(false);
+  });
+  it('shows no percentage without a total', () => {
+    const l = M.gaugeAfter([], { type: 'mcp_progress', server: 's', tool: 't', progress: 7 });
+    expect(M.gaugeText(l[0])).toEqual({ text: '7', pct: null, task: '' });
   });
 });

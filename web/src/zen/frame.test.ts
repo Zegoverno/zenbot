@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cspFor, withCsp, zenNavigation, zenOpen, webLink, SANDBOX, validCommands, validKeyEvent, MAX_COMMANDS } from './frame.ts';
+import { cspFor, withCsp, zenNavigation, zenOpen, webLink, SANDBOX, plainResult, validCommands, validKeyEvent, MAX_COMMANDS } from './frame.ts';
 
 describe('plugin frame', () => {
   it('never gives a plugin UI the page origin', () => {
@@ -116,5 +116,12 @@ describe('plugin keys (zen/key)', () => {
     for (const p of [null, 'k', 5, {}, { key: '' }, { key: 5 }, { key: 'x'.repeat(21) }, { key: 'k', ctrl: 'yes' }, { key: 'k', typing: 1 }, { key: 'k', code: 5 }, { key: 'k\n' }]) {
       expect(validKeyEvent(p), JSON.stringify(p)).toBeNull();
     }
+  });
+});
+
+describe('plainResult', () => {
+  it('drops a null structuredContent or _meta, keeps the rest', () => {
+    expect(plainResult({ content: [], structuredContent: null, _meta: null })).toEqual({ content: [] });
+    expect(plainResult({ content: [], structuredContent: { a: 1 }, _meta: { b: 2 } })).toEqual({ content: [], structuredContent: { a: 1 }, _meta: { b: 2 } });
   });
 });

@@ -325,6 +325,18 @@ async fn serve() -> Result<()> {
         .route("/mcp", get(mcp_status))
         .route("/mcp/login", axum::routing::post(mcp_login))
         .route("/mcp/login/{flow}", axum::routing::post(mcp_login_finish))
+        .route("/mcp/discover", axum::routing::post(mcp::api_discover))
+        .route("/mcp/servers", get(mcp::api_list).post(mcp::api_add))
+        .route("/mcp/servers/{name}", get(mcp::api_detail).delete(mcp::api_remove))
+        .route("/mcp/servers/{name}/tools/{tool}", axum::routing::put(mcp::api_set_tool))
+        .route("/mcp/servers/{name}/resource", get(mcp::api_resource))
+        .route("/mcp/servers/{name}/call", axum::routing::post(mcp::api_call))
+        .route("/mcp/catalog", get(mcp::api_catalog))
+        .route("/mcp/servers/{name}/prompts/get", axum::routing::post(mcp::api_prompt))
+        .route("/mcp/servers/{name}/resources/read", axum::routing::post(mcp::api_read))
+        .route("/mcp/servers/{name}/complete", axum::routing::post(mcp::api_complete))
+        .route("/mcp/servers/{name}/skills/load", axum::routing::post(mcp::api_skill_load))
+        .route("/mcp/servers/{name}/skills/approval", axum::routing::put(mcp::api_skill_approval))
         .route("/mcp/pending", get(mcp_pending))
         .route("/mcp/pending/{id}", axum::routing::post(mcp_respond))
         .route("/skills", get(list_skills))
@@ -353,7 +365,12 @@ async fn serve() -> Result<()> {
         .route_layer(middleware::from_fn(live::after_write))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth));
 
-    let router = Router::new().route("/health", get(health)).nest("/api", api).with_state(app);
+    let router = Router::new().route("/health", get(health))
+        // Public by design: an authorization server fetches it to learn who zenbot is (mcp/login.rs).
+        .route(mcp::DOCUMENT_PATH, get(|| async {
+            match mcp::client_metadata().await { Some(document) => Json(document).into_response(), None => StatusCode::NOT_FOUND.into_response() }
+        }))
+        .nest("/api", api).with_state(app);
 
     // Localhost only unless ZEN_BIND says otherwise: anyone with the token can run commands.
     let bind = std::env::var("ZEN_BIND").ok().filter(|b| !b.trim().is_empty()).unwrap_or_else(|| "127.0.0.1".into());

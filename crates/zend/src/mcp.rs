@@ -19,49 +19,88 @@
 //! a tool result) and `call_tool` (run it). Every call goes through the kernel: recorded like any
 //! tool call, with a timeout, output capped and secrets masked.
 //!
-//! Calls run at the same time, to one server and to several: a server's lock is held only to
-//! connect, and its tools are looked up from its last listing (listed again when a stdio server
-//! says they changed). A stdio server gets each request written under a stdin lock and a reader
-//! task hands each answer to its call by id; it runs in its own process group, killed whole when
-//! it's dropped. A stdio server gets a clean environment and its own cache folder; status only reads
-//! cached counts. A message from a server (a stdio line, an HTTP body) over 8 MB fails the call.
+//! The protocol is the official Rust SDK's (`rmcp`, docs/adr/0004-native-mcp-client.md); this file is
+//! what is zenbot's around it. A connection starts with `server/discover` and speaks 2026-07-28; a
+//! server that doesn't know it (a JSON-RPC error) gets the `initialize` handshake, where it picks
+//! the revision it speaks (2025-11-25, 2025-06-18, 2025-03-26 or 2024-11-05). The negotiated
+//! revision is kept per server (`status` shows it, the log says it at connect). Transports: stdio
+//! and streamable HTTP; an HTTP request carries the server's `headers` and its OAuth token, which a
+//! 401 refreshes once (`ZenHttp`).
 //!
-//! The client asks for MCP 2025-06-18 and accepts a server that answers 2025-03-26 or 2024-11-05;
-//! it refuses other revisions. Resources and prompts
-//! appear as reserved `zen_` operations through the same three wrappers; server tools may not use
-//! that prefix (such a tool is left out). Structured JSON and validated images survive tool results. HTTP SSE responses are
-//! processed as complete events arrive. Named calls connect only their server; discovery has a
+//! Calls run at the same time, to one server and to several: a server's lock is held only to
+//! connect, and its tools are looked up from its last listing (listed again after a
+//! `notifications/tools/list_changed`). A stdio server runs in its own process group, killed whole
+//! when it's dropped, with a clean environment and its own cache folder; status only reads cached
+//! counts. A message from a server (a stdio line, an HTTP body, an SSE event) over 8 MB fails the
+//! call and the next one starts a new session; a tool list is followed for at most 100 pages
+//! (rmcp's page cap; the old client also refused a repeated cursor, rmcp leaves that to the cap).
+//!
+//! Progress, cancellation, tasks, URL elicitation and subscriptions are `runtime.rs` (its header
+//! says how); this file gives it the connection's `Hub` (in `Shared`), the call's clock (`SINK`,
+//! set by `guarded`, whose idle `timeout` progress restarts) and the notifications' callbacks.
+//!
+//! Resources and prompts appear as reserved `zen_` operations through the same three wrappers;
+//! server tools may not use that prefix (such a tool is left out). Structured JSON and validated
+//! images survive tool results. Named calls connect only their server; discovery has a
 //! three-second per-server budget and reports incomplete catalogs instead of hiding delays.
-//! Form elicitation is routed to owner-only pending-request endpoints, with HTTP request context
-//! or one unambiguous active stdio call; ambiguous stdio requests are refused. OAuth refresh uses
-//! owner-provisioned credentials (auth.rs), not an automatic browser login. Sampling, roots,
-//! subscriptions, legacy HTTP+SSE and the newer 2026 protocol lifecycle remain unsupported.
+//! Every call runs under the server's `timeout_s`; while a form waits for the owner the clock stops
+//! and the call may last up to 10 minutes.
+//!
+//! Forms (elicitation) go to owner-only pending-request endpoints (mcp_interaction.rs), both as the
+//! legacy `elicitation/create` request (answered only when exactly one owner-backed call is running
+//! on the connection; ambiguous ones are refused) and as 2026-07-28 MRTR `input_required` rounds
+//! (rmcp runs them in the calling task, so the form belongs to that call). Sampling is answered for
+//! a plugin server with `ai` (plugins.rs `sample`) and refused for anyone else. A bearer token comes
+//! from auth.rs: the owner's browser login (login.rs), provisioned refresh credentials, or a grant
+//! that needs no person (ext_auth.rs: client credentials, enterprise-managed authorization).
+//! `events.rs` adds the Events extension (polling) and `discovery.rs` reads Server Cards before any
+//! connection. Roots, logging, legacy HTTP+SSE and sampling beyond plugins are deprecated in
+//! 2026-07-28 and not built on; docs/mcp-features.md says what is and isn't supported.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::StreamExt;
+use reqwest13::header::{HeaderName, HeaderValue};
+#[allow(deprecated)] // sampling is deprecated in 2026-07-28; plugins with `ai` still use it
+use rmcp::model::{CreateMessageRequestMethod, CreateMessageRequestParams, CreateMessageResult};
+use rmcp::model::{
+    ClientCapabilities, ClientConfig, ClientJsonRpcMessage, CustomNotification, ElicitRequestParams, ElicitResult, ElicitationCapability, ErrorData as McpError, ExtensionCapabilities, FormElicitationCapability,
+    Implementation, JsonObject, ProgressNotificationParam, ProtocolVersion, ResourceUpdatedNotificationParam, SamplingCapability, UrlElicitationCapability, TASKS_EXTENSION_ID,
+};
+use rmcp::service::{ClientLifecycleMode, ClientServiceExt, NotificationContext, RequestContext, RunningService, ServiceError};
+use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClient, StreamableHttpClientTransport, StreamableHttpClientTransportConfig, StreamableHttpError, StreamableHttpPostResponse, StreamableHttpResponseLimits,
+};
+use rmcp::transport::{common::client_side_sse::BoxedSseResponse, IntoTransport};
+use rmcp::{ClientHandler, RoleClient};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, oneshot, Mutex};
-
-type Elicitation = (Value, oneshot::Sender<Value>);
+use tokio::process::Child;
+use tokio::sync::{watch, Mutex};
+use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::{tools, App};
+use crate::tools;
 
 mod auth;
+mod catalog;
+mod connectors;
+mod discovery;
+mod events;
+mod ext_auth;
 mod login;
+mod runtime;
 
-pub(crate) use login::{finish as login_finish, start as login_start};
-
-const PROTOCOL: &str = "2025-06-18";
+pub(crate) use catalog::{api_catalog, api_complete, api_prompt, api_read, api_skill_approval, api_skill_load, find_section as skills_find_section, load_named as skills_load_named};
+pub(crate) use connectors::{api_add, api_call, api_detail, api_list, api_remove, api_resource, api_set_tool};
+pub(crate) use discovery::api_discover;
+pub(crate) use login::{finish as login_finish, start as login_start, DOCUMENT_PATH};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServerConfig {
@@ -87,6 +126,9 @@ pub struct ToolEntry {
     pub schema: Value,
     /// The tool's `_meta` (MCP Apps: `ui.resourceUri`, `ui.visibility`).
     pub meta: Value,
+    /// The tool's `annotations` (`readOnlyHint`, `destructiveHint`, …) with its `title`: what the
+    /// Connectors screen shows and what a new server's default switches follow.
+    pub annotations: Value,
 }
 
 impl ToolEntry {
@@ -192,203 +234,299 @@ pub fn parse_config(text: &str) -> (Vec<ServerConfig>, Vec<String>) {
     (out, problems)
 }
 
-// ---------- connections ----------
+// ---------- connections (rmcp) ----------
 
-/// The largest message a server may send (a stdio line, an HTTP body): past it the call fails
-/// instead of the kernel holding whatever the server streams.
+/// The largest message a server may send (a stdio line, an HTTP body or event): past it the call
+/// fails instead of the kernel holding whatever the server streams.
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 
-/// A local server's process and the calls waiting for its answers. Calls run at the same time: each
-/// writes its request under the stdin lock only, and a reader task hands each response to the call
-/// with its id (as mind.rs does for workers).
-struct StdioConn {
-    stdin: Mutex<ChildStdin>,
-    pending: std::sync::Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>,
-    elicitation: std::sync::Mutex<HashMap<i64, mpsc::UnboundedSender<Elicitation>>>,
-    /// Set by the reader when the server exited or broke the protocol: connect again.
-    closed: AtomicBool,
+/// The most pages of a tool list followed before the catalog is withheld rather than truncated.
+const MAX_PAGES: usize = 100;
+
+/// How a connection starts: `server/discover` for 2026-07-28, and when the server is older (it
+/// answers that with a JSON-RPC error) the `initialize` handshake, where the server picks the
+/// revision it speaks (2025-11-25, 2025-06-18, 2025-03-26 or 2024-11-05).
+fn lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto { preferred_versions: vec![ProtocolVersion::V_2026_07_28], legacy_version: Some(ProtocolVersion::V_2025_11_25) }
+}
+
+/// A call the owner is behind: forms the server asks during it go to the owner's session, and the
+/// server's timeout stops counting while one waits (`pause`).
+#[derive(Clone)]
+struct Interactive {
+    app: crate::AppState,
+    session: Uuid,
+    pause: Arc<watch::Sender<Option<Instant>>>,
+}
+
+tokio::task_local! {
+    /// Set around a call: rmcp fulfils MRTR `input_required` rounds in the calling task, so the
+    /// form belongs to that call, however many are running.
+    static CALL: Interactive;
+}
+
+/// What a connection's handler and its calls share.
+#[derive(Default)]
+struct Shared {
     /// Set when the server said its tool list changed (`notifications/tools/list_changed`).
     stale: AtomicBool,
+    /// The calls with an owner behind them, by number: a server's own `elicitation/create` request
+    /// (legacy protocols) names no call, so it is answered only when exactly one is running.
+    calls: std::sync::Mutex<HashMap<u64, Interactive>>,
+    next_call: AtomicU64,
+    /// Set when a remote answer went over `MAX_MESSAGE`: rmcp reports that only as a closed
+    /// transport, so the call's error names the size from this.
+    oversize: AtomicBool,
+    /// Progress, tasks, addresses and subscriptions (runtime.rs).
+    hub: runtime::Hub,
+    /// Extensions declared besides Tasks, set before connecting: the authorization grant the
+    /// server's `oauth` uses (ext_auth.rs).
+    extensions: std::sync::OnceLock<Vec<&'static str>>,
+    /// The server's event types, as last listed (events.rs).
+    events: events::State,
+}
+
+/// zenbot as an MCP client: what it offers a server and how it answers what the server asks.
+struct Client {
+    server: String,
     /// The plugin whose server this is, when it may ask for completions (`ai`): its
     /// `sampling/createMessage` requests are answered (plugins.rs `sample`); anyone else's refused.
     sampling: Option<String>,
+    timeout: Duration,
+    shared: Arc<Shared>,
+}
+
+impl Client {
+    fn interactive(&self) -> Option<Interactive> {
+        CALL.try_with(Clone::clone).ok().or_else(|| {
+            let calls = self.shared.calls.lock().unwrap_or_else(|e| e.into_inner());
+            if calls.len() == 1 { calls.values().next().cloned() } else { None }
+        })
+    }
+}
+
+/// MCP Apps: zenbot draws a tool's `ui://` HTML inline (web/src/zen/PluginFrame.svelte, app-bridge),
+/// so it says so; a server may register its UI only for clients that declare this.
+const UI_EXTENSION_ID: &str = "io.modelcontextprotocol/ui";
+fn ui_extension() -> JsonObject {
+    json!({ "mimeTypes": ["text/html;profile=mcp-app"] }).as_object().cloned().unwrap_or_default()
+}
+
+#[allow(deprecated)] // sampling is deprecated in 2026-07-28; plugins with `ai` still use it
+impl ClientHandler for Client {
+    /// What zenbot offers a server: forms and addresses (elicitation) and tasks to all, sampling
+    /// only to a plugin with `ai`.
+    fn get_info(&self) -> ClientConfig {
+        let mut capabilities = ClientCapabilities::default();
+        capabilities.elicitation = Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()).with_url(UrlElicitationCapability::new()));
+        capabilities.extensions = Some(ExtensionCapabilities::from([(TASKS_EXTENSION_ID.to_string(), JsonObject::new()), (events::EXTENSION_ID.to_string(), JsonObject::new()), (UI_EXTENSION_ID.to_string(), ui_extension())]));
+        for id in self.shared.extensions.get().into_iter().flatten() {
+            capabilities.extensions.get_or_insert_with(Default::default).insert((*id).to_string(), JsonObject::new());
+        }
+        if self.sampling.is_some() {
+            capabilities.sampling = Some(SamplingCapability::default());
+        }
+        ClientConfig::new(capabilities, Implementation::new("zenbot", env!("CARGO_PKG_VERSION"))).with_protocol_version(ProtocolVersion::V_2025_11_25)
+    }
+
+    /// A form or an address (the legacy request; an MRTR round goes through `runtime::fulfil`): the
+    /// owner answers it with `zen mcp-respond` (mcp_interaction.rs). Anything else (no call to
+    /// attach it to, a refusing session, an address that isn't safe to show) is cancelled.
+    async fn create_elicitation(&self, request: ElicitRequestParams, context: RequestContext<RoleClient>) -> Result<ElicitResult, McpError> {
+        let Some(call) = self.interactive() else {
+            return Err(McpError::invalid_request("elicitation requires one unambiguous active owner tool call", None));
+        };
+        let params = serde_json::to_value(&request).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let id = serde_json::to_value(&context.id).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        runtime::note_address(&self.shared.hub, Some(&call), &params);
+        runtime::elicit_owner(&call, &self.server, self.timeout, id, params).await
+    }
+
+    async fn create_message(&self, params: CreateMessageRequestParams, _context: RequestContext<RoleClient>) -> Result<CreateMessageResult, McpError> {
+        let Some(plugin) = &self.sampling else { return Err(McpError::method_not_found::<CreateMessageRequestMethod>()) };
+        let params = serde_json::to_value(&params).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let result = crate::plugins::sample(plugin, &params).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+        serde_json::from_value(result).map_err(|e| McpError::internal_error(e.to_string(), None))
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        runtime::note(&self.shared, runtime::Note::Tools);
+    }
+
+    async fn on_prompt_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        runtime::note(&self.shared, runtime::Note::Prompts);
+    }
+
+    async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        runtime::note(&self.shared, runtime::Note::Resources);
+    }
+
+    async fn on_resource_updated(&self, params: ResourceUpdatedNotificationParam, _context: NotificationContext<RoleClient>) {
+        runtime::note(&self.shared, runtime::Note::Updated(params.uri));
+    }
+
+    async fn on_progress(&self, params: ProgressNotificationParam, _context: NotificationContext<RoleClient>) {
+        self.shared.hub.progress(params).await;
+    }
+
+    /// `notifications/elicitation/complete`: the owner finished what an address asked.
+    async fn on_custom_notification(&self, notification: CustomNotification, _context: NotificationContext<RoleClient>) {
+        if notification.method == "notifications/elicitation/complete" {
+            if let Some(id) = notification.params.as_ref().and_then(|p| p["elicitationId"].as_str()) {
+                self.shared.hub.address_done(id).await;
+            }
+        }
+    }
+}
+
+/// A live connection: rmcp's running client, and the server's process when it's a local one.
+struct Conn {
+    service: RunningService<RoleClient, Client>,
+    shared: Arc<Shared>,
+    /// The revision negotiated (`2026-07-28`, `2025-06-18`, …).
+    protocol: String,
+    /// Set after a failed call: the next one starts a new MCP session.
+    closed: AtomicBool,
+    /// Calls running on it now.
+    active: AtomicUsize,
     /// The server runs in its own process group (an `npx` or `sh` starts children): dropping the
     /// connection kills all of it, not just the first process.
-    _group: tools::GroupKill,
-    _child: Child,
-}
-
-/// What zenbot offers a server at `initialize`: forms (elicitation) to all, sampling only to a plugin
-/// with `ai`.
-fn capabilities(cfg: &ServerConfig) -> Value {
-    if cfg.plugin.as_ref().is_some_and(|p| p.ai) {
-        json!({ "elicitation": {}, "sampling": {} })
-    } else {
-        json!({ "elicitation": {} })
-    }
-}
-
-/// A started server's pipes, before its process is attached (`with_child`).
-struct Started {
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    group: tools::GroupKill,
-    sampling: Option<String>,
-}
-
-impl Started {
-    fn with_child(self, child: Child) -> Arc<StdioConn> {
-        let io = Arc::new(StdioConn {
-            stdin: Mutex::new(self.stdin),
-            pending: Default::default(),
-            elicitation: Default::default(),
-            closed: AtomicBool::new(false),
-            stale: AtomicBool::new(false),
-            sampling: self.sampling,
-            _group: self.group,
-            _child: child,
-        });
-        tokio::spawn(read_stdio(Arc::downgrade(&io), self.stdout));
-        io
-    }
-}
-
-impl StdioConn {
-    /// Take a spawned server's pipes; `sampling` names the plugin whose requests are answered.
-    fn start(child: &mut Child, sampling: Option<String>) -> Result<Started> {
-        let group = tools::GroupKill(child.id().map(|p| p as i32));
-        let stdin = child.stdin.take().context("no stdin")?;
-        let stdout = BufReader::new(child.stdout.take().context("no stdout")?);
-        Ok(Started { stdin, stdout, group, sampling })
-    }
-
-    fn fail_pending(&self, why: &str) {
-        self.closed.store(true, Ordering::SeqCst);
-        let waiters: Vec<_> = self.pending.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
-        for (_, w) in waiters {
-            let _ = w.send(Err(why.to_string()));
-        }
-    }
-
-    async fn write(&self, msg: &Value) -> Result<()> {
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(format!("{msg}\n").as_bytes()).await?;
-        stdin.flush().await?;
-        Ok(())
-    }
-}
-
-/// Hand a local server's messages to the calls waiting for them, until it exits.
-async fn read_stdio(conn: std::sync::Weak<StdioConn>, mut stdout: BufReader<ChildStdout>) {
-    let why = loop {
-        let line = match read_line_capped(&mut stdout, MAX_MESSAGE).await {
-            Ok(Some(line)) => line,
-            Ok(None) => break "the server exited".to_string(),
-            Err(e) => break format!("{e:#}"),
-        };
-        let Some(conn) = conn.upgrade() else { return };
-        let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
-        match (v.get("method").and_then(Value::as_str), v.get("id")) {
-            (None, Some(id)) => {
-                if let Some(w) = id.as_i64().and_then(|id| conn.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id)) {
-                    let _ = w.send(Ok(v));
-                }
-            }
-            (Some("elicitation/create"), Some(id)) => {
-                // Legacy stdio has no mandatory parent request ID. Never guess between sessions.
-                let context = {
-                    let pending = conn.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    if pending.len() == 1 {
-                        pending.keys().next().and_then(|id| conn.elicitation.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned())
-                    } else { None }
-                };
-                if let Some(context) = context {
-                    let (tx, rx) = oneshot::channel();
-                    if context.send((v.clone(), tx)).is_ok() {
-                        let io = conn.clone();
-                        let id = id.clone();
-                        tokio::spawn(async move {
-                            if let Ok(result) = rx.await { let _ = io.write(&json!({"jsonrpc":"2.0","id":id,"result":result})).await; }
-                        });
-                        continue;
-                    }
-                }
-                let _ = conn.write(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"elicitation requires one unambiguous active owner tool call"}})).await;
-            }
-            (Some("sampling/createMessage"), Some(id)) if conn.sampling.is_some() => {
-                let (io, id, plugin, params) = (conn.clone(), id.clone(), conn.sampling.clone().unwrap_or_default(), v["params"].clone());
-                tokio::spawn(async move {
-                    let reply = match crate::plugins::sample(&plugin, &params).await {
-                        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                        Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": format!("{e:#}") } }),
-                    };
-                    let _ = io.write(&reply).await;
-                });
-            }
-            // Sampling (but for a plugin granted `ai`) and filesystem roots are unsupported.
-            (Some(_), Some(id)) => {
-                let reply = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not supported by zenbot" } });
-                let _ = conn.write(&reply).await;
-            }
-            (Some("notifications/tools/list_changed"), None) => conn.stale.store(true, Ordering::SeqCst),
-            _ => {}
-        }
-    };
-    if let Some(conn) = conn.upgrade() {
-        conn.fail_pending(&why);
-    }
-}
-
-/// One line (without its newline), None at the end of the stream; an error past `max` bytes.
-async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R, max: usize) -> Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    loop {
-        let buf = r.fill_buf().await?;
-        if buf.is_empty() {
-            return Ok((!line.is_empty()).then_some(line));
-        }
-        let (take, done) = match buf.iter().position(|&b| b == b'\n') {
-            Some(i) => (i + 1, true),
-            None => (buf.len(), false),
-        };
-        if line.len() + take > max + 1 {
-            bail!("the server sent a message over {} MB", max / 1024 / 1024);
-        }
-        line.extend_from_slice(&buf[..take]);
-        r.consume(take);
-        if done {
-            line.pop();
-            return Ok(Some(line));
-        }
-    }
-}
-
-enum Conn {
-    Stdio(Arc<StdioConn>),
-    /// `closed` after a failed call: the next one starts a new MCP session.
-    Http { session: std::sync::Mutex<Option<String>>, closed: AtomicBool },
+    _group: Option<tools::GroupKill>,
+    _child: Option<Child>,
 }
 
 impl Conn {
     fn usable(&self) -> bool {
-        match self {
-            Conn::Stdio(io) => io.usable(),
-            Conn::Http { closed, .. } => !closed.load(Ordering::SeqCst),
-        }
+        !self.closed.load(Ordering::SeqCst) && !self.service.is_closed()
     }
 
     /// Don't use this connection again: connect afresh next time.
-    fn close(&self, why: &str) {
-        match self {
-            Conn::Stdio(io) => io.fail_pending(why),
-            Conn::Http { closed, .. } => closed.store(true, Ordering::SeqCst),
-        }
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.service.cancellation_token().cancel();
     }
 
     fn stale(&self) -> bool {
-        matches!(self, Conn::Stdio(io) if io.stale.load(Ordering::SeqCst))
+        self.shared.stale.load(Ordering::SeqCst)
+    }
+
+    /// What the server said it offers (`tools`, `resources`, `prompts`, …), as JSON.
+    fn capabilities(&self) -> Value {
+        self.service.peer_info().and_then(|i| serde_json::to_value(&i.capabilities).ok()).unwrap_or(Value::Null)
     }
 }
+
+/// Registers an owner-backed call for the length of the call.
+struct Registered<'a>(&'a Shared, u64);
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.0.calls.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
+}
+
+/// Counts a call on a connection while it runs.
+struct Counted<'a>(&'a Conn);
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// rmcp's HTTP client with zenbot's sign-in: each request carries the current OAuth token (refreshed
+/// when it expires, auth.rs), and a 401 refreshes it once and retries.
+#[derive(Clone)]
+struct ZenHttp {
+    inner: reqwest13::Client,
+    oauth: Option<auth::OAuthConfig>,
+    name: String,
+    url: String,
+    token: Arc<Mutex<Option<auth::Token>>>,
+    shared: Arc<Shared>,
+}
+
+type HttpError = StreamableHttpError<reqwest13::Error>;
+
+impl ZenHttp {
+    async fn bearer(&self) -> Result<Option<String>, HttpError> {
+        auth::bearer(self.oauth.as_ref(), &self.name, &self.url, &self.token).await.map_err(|e| StreamableHttpError::UnexpectedServerResponse(format!("{e:#}").into()))
+    }
+
+    /// The event stream, noting an event over the size limit (rmcp's error says "exceeded the
+    /// maximum size") in `shared.oversize`.
+    fn watch(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
+        let shared = self.shared.clone();
+        futures_util::StreamExt::boxed(futures_util::StreamExt::inspect(stream, move |item| {
+            if let Err(e) = item {
+                if format!("{e}").contains("exceeded the maximum size") {
+                    shared.oversize.store(true, Ordering::SeqCst);
+                }
+            }
+        }))
+    }
+
+    /// `send` with the current token; on a 401, once more with a refreshed one.
+    async fn with_token<T, F, Fut>(&self, send: F) -> Result<T, HttpError>
+    where
+        F: Fn(Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, HttpError>>,
+    {
+        match send(self.bearer().await?).await {
+            Err(StreamableHttpError::AuthRequired(challenge)) => {
+                auth::expire(&self.token).await;
+                match self.bearer().await? {
+                    Some(token) => send(Some(token)).await,
+                    None => Err(StreamableHttpError::AuthRequired(challenge)),
+                }
+            }
+            // 403 insufficient_scope: no retry can help; the next login asks for what's missing.
+            Err(StreamableHttpError::InsufficientScope(e)) if login::challenge_param(&e.www_authenticate_header, "error").as_deref() == Some("insufficient_scope") => {
+                let scope = login::challenge_param(&e.www_authenticate_header, "scope");
+                if let Some(scope) = &scope {
+                    if let Err(note) = auth::note_required_scope(&self.name, scope) { tracing::warn!("MCP `{}`: couldn't keep the required scope: {note:#}", self.name); }
+                }
+                let grant = self.oauth.as_ref().is_some_and(|o| o.grant.is_some());
+                Err(StreamableHttpError::UnexpectedServerResponse(auth::step_up_message(&self.name, scope.as_deref(), grant).into()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl StreamableHttpClient for ZenHttp {
+    type Error = reqwest13::Error;
+
+    async fn post_message(&self, uri: Arc<str>, message: ClientJsonRpcMessage, session_id: Option<Arc<str>>, auth_header: Option<String>, custom_headers: HashMap<HeaderName, HeaderValue>) -> Result<StreamableHttpPostResponse, HttpError> {
+        self.post_message_with_response_limits(uri, message, session_id, auth_header, custom_headers, StreamableHttpResponseLimits::default()).await
+    }
+
+    async fn post_message_with_response_limits(&self, uri: Arc<str>, message: ClientJsonRpcMessage, session_id: Option<Arc<str>>, _auth_header: Option<String>, custom_headers: HashMap<HeaderName, HeaderValue>, limits: StreamableHttpResponseLimits) -> Result<StreamableHttpPostResponse, HttpError> {
+        let mut custom_headers = custom_headers;
+        custom_headers.extend(events::routing_headers(&message, &self.shared));
+        match self.with_token(|token| self.inner.post_message_with_response_limits(uri.clone(), message.clone(), session_id.clone(), token, custom_headers.clone(), limits)).await {
+            Err(e @ StreamableHttpError::ResponseBodyTooLarge { .. }) => {
+                self.shared.oversize.store(true, Ordering::SeqCst);
+                Err(e)
+            }
+            Ok(StreamableHttpPostResponse::Sse(stream, id)) => Ok(StreamableHttpPostResponse::Sse(self.watch(stream), id)),
+            other => other,
+        }
+    }
+
+    async fn delete_session(&self, uri: Arc<str>, session_id: Arc<str>, _auth_header: Option<String>, custom_headers: HashMap<HeaderName, HeaderValue>) -> Result<(), HttpError> {
+        self.with_token(|token| self.inner.delete_session(uri.clone(), session_id.clone(), token, custom_headers.clone())).await
+    }
+
+    async fn get_stream(&self, uri: Arc<str>, session_id: Option<Arc<str>>, last_event_id: Option<String>, auth_header: Option<String>, custom_headers: HashMap<HeaderName, HeaderValue>) -> Result<BoxedSseResponse, HttpError> {
+        self.get_stream_with_max_sse_event_size(uri, session_id, last_event_id, auth_header, custom_headers, MAX_MESSAGE).await
+    }
+
+    async fn get_stream_with_max_sse_event_size(&self, uri: Arc<str>, session_id: Option<Arc<str>>, last_event_id: Option<String>, _auth_header: Option<String>, custom_headers: HashMap<HeaderName, HeaderValue>, max_sse_event_size: usize) -> Result<BoxedSseResponse, HttpError> {
+        self.with_token(|token| self.inner.get_stream_with_max_sse_event_size(uri.clone(), session_id.clone(), last_event_id.clone(), token, custom_headers.clone(), max_sse_event_size)).await.map(|s| self.watch(s))
+    }
+}
+
 
 /// A configured server. Its lock is held only to connect (or list its tools again), never across a
 /// call, so one slow call holds up neither the server's other calls nor any other server.
@@ -396,9 +534,8 @@ struct Server {
     cfg: ServerConfig,
     /// The agent whose own `mcp.json` it comes from; None for the global one.
     agent: Option<String>,
-    next_id: AtomicI64,
     state: Mutex<State>,
-    auth: Mutex<Option<auth::Token>>,
+    auth: Arc<Mutex<Option<auth::Token>>>,
 }
 
 #[derive(Default)]
@@ -407,6 +544,8 @@ struct State {
     /// The server's tools as last listed: what find_tools, load_tool and call_tool look up.
     tools: Vec<ToolEntry>,
     error: Option<String>,
+    /// The MCP revision the connection negotiated (`2026-07-28`, `2025-06-18`, …).
+    protocol: Option<String>,
     /// When connecting last failed: a server that is down isn't retried for `RETRY_AFTER`, so it
     /// doesn't cost its connect timeout on every find_tools / call_tool.
     failed_at: Option<std::time::Instant>,
@@ -427,8 +566,6 @@ static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registr
 
 /// Each agent's own servers (`agents/<name>/mcp.json`), by agent: only that agent sees them.
 static AGENT_REGISTRIES: LazyLock<Mutex<HashMap<String, Registry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(10)).build().expect("http client"));
 
 /// Read the config again when it changed since it was loaded; servers whose config changed are
 /// restarted, removed ones dropped.
@@ -480,7 +617,7 @@ fn reload(reg: &mut Registry, path: &std::path::Path, agent: Option<&str>) {
         .map(|cfg| {
             let server = match old.remove(&cfg.name) {
                 Some(s) if s.cfg == cfg => s,
-                _ => Arc::new(Server { cfg, agent: agent.map(str::to_string), next_id: AtomicI64::new(1), state: Mutex::default(), auth: Mutex::default() }),
+                _ => Arc::new(Server { cfg, agent: agent.map(str::to_string), state: Mutex::default(), auth: Arc::default() }),
             };
             (server.cfg.name.clone(), server)
         })
@@ -516,15 +653,21 @@ fn pick(own: Option<&Registry>, global: &Registry, who: &crate::agents::Agent) -
 
 impl Server {
     /// The live connection and the tools, connecting (or listing the tools again) when needed.
+    /// The connection and the tools the owner left on (Connectors' switches, `connectors.rs`):
+    /// what agents and apps see.
     async fn ensure(&self) -> Result<(Arc<Conn>, Vec<ToolEntry>)> {
+        let (conn, tools) = self.ensure_all().await?;
+        Ok((conn, connectors::switched(self, tools)))
+    }
+
+    /// The connection and every tool the server lists, switched off or not.
+    async fn ensure_all(&self) -> Result<(Arc<Conn>, Vec<ToolEntry>)> {
         let mut st = self.state.lock().await;
         if let Some(conn) = st.conn.clone().filter(|c| c.usable()) {
             if !conn.stale() {
                 return Ok((conn, st.tools.clone()));
             }
-            if let Conn::Stdio(io) = &*conn {
-                io.stale.store(false, Ordering::SeqCst);
-            }
+            conn.shared.stale.store(false, Ordering::SeqCst);
             match self.list_tools(&conn).await {
                 Ok(mut tools) => {
                     tools.extend(st.tools.iter().filter(|t| service_method(&t.name).is_some()).cloned());
@@ -542,7 +685,7 @@ impl Server {
         }
         match self.connect().await {
             Ok((conn, tools)) => {
-                *st = State { conn: Some(conn.clone()), tools: tools.clone(), error: None, failed_at: None };
+                *st = State { protocol: Some(conn.protocol.clone()), conn: Some(conn.clone()), tools: tools.clone(), error: None, failed_at: None };
                 Ok((conn, tools))
             }
             Err(e) => {
@@ -559,7 +702,7 @@ impl Server {
                 // A plugin's server: only ever in its sandbox (an error without bubblewrap), with
                 // a clean environment (plugins.rs `command`).
                 let mut command = crate::plugins::command(run, &self.cfg.args)?;
-                let mut child = command
+                let child = command
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
@@ -567,7 +710,7 @@ impl Server {
                     .kill_on_drop(true)
                     .spawn()
                     .with_context(|| format!("starting plugin `{}`'s server", run.name))?;
-                Arc::new(Conn::Stdio(StdioConn::start(&mut child, run.ai.then(|| run.name.clone()))?.with_child(child)))
+                self.open_stdio(child, run.ai.then(|| run.name.clone())).await?
             }
             (Some(cmd), _, None) => {
                 // A clean environment: the kernel's own (its token, API keys) never reaches a
@@ -592,7 +735,7 @@ impl Server {
                     .env("npm_config_cache", dir.join("cache/npm"))
                     .env("PIP_CACHE_DIR", dir.join("cache/pip"))
                     .env("UV_CACHE_DIR", dir.join("cache/uv"));
-                let mut child = command
+                let child = command
                     .envs(keep.iter().filter_map(|k| std::env::var(k).ok().map(|v| (*k, v))))
                     .envs(self.cfg.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                     .stdin(Stdio::piped())
@@ -602,233 +745,191 @@ impl Server {
                     .kill_on_drop(true)
                     .spawn()
                     .with_context(|| format!("starting `{cmd}`"))?;
-                Arc::new(Conn::Stdio(StdioConn::start(&mut child, None)?.with_child(child)))
+                self.open_stdio(child, None).await?
             }
-            _ => Arc::new(Conn::Http { session: std::sync::Mutex::new(None), closed: AtomicBool::new(false) }),
+            _ => self.open_http().await?,
         };
-        let init = self
-            .request(&conn, "initialize", json!({ "protocolVersion": PROTOCOL, "capabilities": capabilities(&self.cfg), "clientInfo": { "name": "zenbot", "version": env!("CARGO_PKG_VERSION") } }))
-            .await?;
-        validate_protocol(&init)?;
-        self.notify(&conn, "notifications/initialized", json!({})).await?;
-        let mut tools = if init["capabilities"].get("tools").is_some() { self.list_tools(&conn).await? } else { Vec::new() };
-        tools.extend(service_entries(&self.cfg, &init["capabilities"]));
+        tracing::info!("MCP server `{}` speaks {}", self.cfg.name, conn.protocol);
+        let mut tools = if conn.capabilities().get("tools").is_some() { self.list_tools(&conn).await? } else { Vec::new() };
+        tools.extend(service_entries(&self.cfg, &conn.capabilities()));
+        tools.extend(runtime::entries(&self.cfg, &conn.capabilities()));
+        tools.extend(events::entries(&self.cfg, &conn.capabilities()));
         Ok((conn, tools))
     }
 
+    /// Start a local server's MCP session over its pipes. `sampling` names the plugin whose
+    /// requests are answered.
+    async fn open_stdio(&self, mut child: Child, sampling: Option<String>) -> Result<Arc<Conn>> {
+        let group = tools::GroupKill(child.id().map(|p| p as i32));
+        let stdin = child.stdin.take().context("no stdin")?;
+        let stdout = child.stdout.take().context("no stdout")?;
+        let transport = AsyncRwTransport::new_client(stdout, stdin).with_max_line_length(MAX_MESSAGE);
+        self.open(transport, sampling, Some((group, child)), Arc::new(Shared::default())).await
+    }
+
+    /// Start a remote server's MCP session (streamable HTTP, `headers`, OAuth by `ZenHttp`).
+    async fn open_http(&self) -> Result<Arc<Conn>> {
+        let url = self.cfg.url.as_deref().context("no url")?;
+        let mut headers = reqwest13::header::HeaderMap::new();
+        for (k, v) in &self.cfg.headers {
+            let name = HeaderName::from_bytes(k.as_bytes()).with_context(|| format!("header `{k}`"))?;
+            let value = HeaderValue::from_str(v).with_context(|| format!("header `{k}`"))?;
+            headers.append(name, value);
+        }
+        let inner = reqwest13::Client::builder().redirect(reqwest13::redirect::Policy::none()).connect_timeout(Duration::from_secs(10)).default_headers(headers).build()?;
+        let shared = Arc::new(Shared::default());
+        let http = ZenHttp { inner, oauth: self.cfg.oauth.clone(), name: self.cfg.name.clone(), url: url.to_string(), token: self.auth.clone(), shared: shared.clone() };
+        let config = StreamableHttpClientTransportConfig::with_uri(url).max_json_response_size(MAX_MESSAGE).max_sse_event_size(MAX_MESSAGE);
+        self.open(StreamableHttpClientTransport::with_client(http, config), None, None, shared).await
+    }
+
+    /// Run MCP's startup on `transport`: discovery or `initialize`, within the server's timeout.
+    async fn open<T, E, A>(&self, transport: T, sampling: Option<String>, process: Option<(tools::GroupKill, Child)>, shared: Arc<Shared>) -> Result<Arc<Conn>>
+    where
+        T: IntoTransport<RoleClient, E, A>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let _ = shared.hub.who.set(runtime::Who { server: self.cfg.name.clone(), sampling: sampling.clone(), timeout: self.cfg.timeout });
+        let _ = shared.extensions.set(self.cfg.oauth.as_ref().and_then(|o| o.grant.as_ref()).map(|g| g.extension()).into_iter().collect());
+        let client = Client { server: self.cfg.name.clone(), sampling, timeout: self.cfg.timeout, shared: shared.clone() };
+        let started = tokio::time::timeout(self.cfg.timeout, client.serve_with_lifecycle(transport, lifecycle())).await.map_err(|_| anyhow!("no answer within {}s", self.cfg.timeout.as_secs()))?;
+        let service = started.map_err(|e| {
+            if e.is_authorization_required() { anyhow!("the server needs sign-in: {}", auth::login_hint(&self.cfg.name)) } else { anyhow!("{e}") }
+        })?;
+        let protocol = service.peer_info().map(|i| i.protocol_version.to_string()).unwrap_or_default();
+        let (group, child) = process.unzip();
+        let conn = Arc::new(Conn { service, shared, protocol, closed: AtomicBool::new(false), active: AtomicUsize::new(0), _group: group, _child: child });
+        runtime::start(&conn);
+        Ok(conn)
+    }
+
     async fn list_tools(&self, conn: &Arc<Conn>) -> Result<Vec<ToolEntry>> {
+        let listed = self.guarded(conn, None, conn.service.list_all_tools_with_max_pages(MAX_PAGES)).await?;
         let mut tools = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut seen = HashSet::new();
-        loop {
-            let params = match &cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let page = self.request(conn, "tools/list", params).await?;
-            for t in page["tools"].as_array().into_iter().flatten() {
-                let name = t["name"].as_str().unwrap_or("").to_string();
-                if name.starts_with("zen_") {
-                    // Reserved for the resource and prompt operations: skip it, keep the rest.
-                    tracing::warn!("MCP server `{}`: tool `{name}` uses the reserved zen_ prefix; left out", self.cfg.name);
-                    continue;
-                }
-                anyhow::ensure!(tools.len() < 10000, "tools/list exceeds 10000 entries; catalog withheld");
-                if name.is_empty() || (!self.cfg.include.is_empty() && !self.cfg.include.contains(&name)) || self.cfg.exclude.contains(&name) {
-                    continue;
-                }
-                tools.push(ToolEntry {
-                    server: self.cfg.name.clone(),
-                    name,
-                    description: t["description"].as_str().unwrap_or("").to_string(),
-                    schema: t["inputSchema"].clone(),
-                    meta: t["_meta"].clone(),
-                });
+        for t in listed.items {
+            let t = serde_json::to_value(&t)?;
+            let name = t["name"].as_str().unwrap_or("").to_string();
+            if name.starts_with("zen_") {
+                // Reserved for the resource and prompt operations: skip it, keep the rest.
+                tracing::warn!("MCP server `{}`: tool `{name}` uses the reserved zen_ prefix; left out", self.cfg.name);
+                continue;
             }
-            cursor = page["nextCursor"].as_str().map(String::from);
-            if let Some(c) = &cursor {
-                anyhow::ensure!(seen.insert(c.clone()), "tools/list repeated a pagination cursor");
-                anyhow::ensure!(seen.len() < 1000, "tools/list exceeded 1000 pages; catalog withheld rather than truncated");
-            } else {
-                break;
+            anyhow::ensure!(tools.len() < 10000, "tools/list exceeds 10000 entries; catalog withheld");
+            if name.is_empty() || (!self.cfg.include.is_empty() && !self.cfg.include.contains(&name)) || self.cfg.exclude.contains(&name) {
+                continue;
             }
+            tools.push(ToolEntry {
+                server: self.cfg.name.clone(),
+                name,
+                description: t["description"].as_str().unwrap_or("").to_string(),
+                schema: t["inputSchema"].clone(),
+                meta: t["_meta"].clone(),
+                annotations: connectors::annotations(&t),
+            });
         }
         Ok(tools)
     }
 
-    async fn notify(&self, conn: &Conn, method: &str, params: Value) -> Result<()> {
-        let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        match conn {
-            Conn::Stdio(io) => io.write(&msg).await,
-            Conn::Http { session, .. } => {
-                let current = session.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                self.post(&msg, current.as_deref()).await.map(|_| ())
+    /// One MCP operation on `conn` (`tools/call`, and the resource and prompt operations of
+    /// `service_method`): its result as JSON, or the server's error. With an owner behind it
+    /// (`context`) the server may ask forms.
+    async fn operate(&self, conn: &Arc<Conn>, method: &str, params: Value, context: Option<(&crate::AppState, Uuid)>) -> Result<Value> {
+        let service = &conn.service;
+        let work = async {
+            match method {
+                "tools/call" => runtime::call_tool(conn, params_of(method, params)?).await,
+                "tasks/get" | "tasks/cancel" | "zen/tasks/list" | "resources/subscribe" | "resources/unsubscribe" | "zen/resources/updates" => runtime::operate(conn, method, params).await,
+                "events/list" | "events/poll" => events::operate(conn, &self.cfg.name, method, params).await,
+                "resources/list" => json(service.list_resources(Some(params_of(method, params)?)).await?),
+                "resources/templates/list" => json(service.list_resource_templates(Some(params_of(method, params)?)).await?),
+                "resources/read" => json(service.read_resource(params_of(method, params)?).await?),
+                "completion/complete" => json(service.complete(params_of(method, params)?).await?),
+                "skills/list" => json(service.list_skills(Some(params_of(method, params)?)).await?),
+                "skills/get" => json(service.get_skill(params_of(method, params)?).await?),
+                "prompts/list" => json(service.list_prompts(Some(params_of(method, params)?)).await?),
+                "prompts/get" => json(service.get_prompt(params_of(method, params)?).await?),
+                other => Err(ServiceError::McpError(McpError::invalid_request(format!("zenbot makes no `{other}` requests"), None))),
             }
-        }
+        };
+        self.guarded(conn, context, work).await
     }
 
-    /// A request on `conn`: its result, or its JSON-RPC error. A broken connection (an exited
-    /// server, a failed HTTP call, a message too large) is an error too, and isn't used again.
-    async fn request(&self, conn: &Arc<Conn>, method: &str, params: Value) -> Result<Value> {
-        self.request_inner(conn, method, params, None).await
-    }
-
-    async fn request_inner(&self, conn: &Arc<Conn>, method: &str, params: Value, context: Option<(&App, Uuid)>) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let timeout = if context.is_some() { self.cfg.timeout.max(Duration::from_secs(600)) } else { self.cfg.timeout };
-        let res = tokio::time::timeout(timeout, async {
-            match &**conn {
-                Conn::Stdio(io) => {
-                    let (tx, rx) = oneshot::channel();
-                    io.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-                    // Unanswered (a timeout, a dropped call): forget the waiter.
-                    let _forget = Forget(io.clone(), id);
-                    anyhow::ensure!(io.usable(), "the server exited");
-                    let (elicits, mut requests) = mpsc::unbounded_channel();
-                    if context.is_some() { io.elicitation.lock().unwrap_or_else(|e| e.into_inner()).insert(id, elicits); }
-                    io.write(&msg).await?;
-                    let mut rx = rx;
-                    // As for HTTP: the server's timeout restarts once the owner answered a form.
-                    let mut deadline = tokio::time::Instant::now() + self.cfg.timeout;
-                    loop {
-                        tokio::select! {
-                            result = &mut rx => break result.map_err(|_| anyhow!("the server exited"))?.map_err(|e| anyhow!(e)),
-                            Some((request, reply)) = requests.recv(), if context.is_some() => {
-                                let (app, session) = context.unwrap();
-                                let result = crate::mcp_interaction::elicit(app, session, &self.cfg.name, &request["id"], &request["params"]).await.unwrap_or_else(|_| json!({"action":"cancel"}));
-                                let _ = reply.send(result);
-                                deadline = tokio::time::Instant::now() + self.cfg.timeout;
-                            }
-                            _ = tokio::time::sleep_until(deadline) => anyhow::bail!("timed out after {}s", self.cfg.timeout.as_secs()),
-                        }
-                    }
-                }
-                Conn::Http { session, .. } => {
-                    let current = session.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let (body, new_session) = self.post_inner(&msg, current.as_deref(), context).await?;
-                    if let Some(s) = new_session {
-                        *session.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
-                    }
-                    body.into_iter().find(|v| v["id"] == json!(id)).context("the server's answer had no response for the request")
+    /// Run `work` under the server's timeout and keep `conn` honest: a JSON-RPC error from the
+    /// server leaves it usable, a broken transport or a stuck server doesn't (the next call
+    /// connects again). With an owner behind the call, the timeout stops while a form waits for
+    /// them and the whole call may last up to 10 minutes.
+    async fn guarded<'a, T: Send>(&self, conn: &'a Arc<Conn>, context: Option<(&crate::AppState, Uuid)>, work: impl std::future::Future<Output = Result<T, ServiceError>> + Send + 'a) -> Result<T> {
+        conn.active.fetch_add(1, Ordering::SeqCst);
+        let _counted = Counted(conn);
+        let timeout = self.cfg.timeout;
+        let (pause, mut clock) = watch::channel(Some(Instant::now() + timeout));
+        let pause = Arc::new(pause);
+        // What progress and tasks need of the call: its idle clock and the owner's session (runtime.rs).
+        let sink = Arc::new(runtime::Sink { pause: pause.clone(), timeout, target: context.map(|(app, session)| (app.clone(), session)) });
+        let _registered: Option<Registered>;
+        let mut work: Pin<Box<dyn std::future::Future<Output = Result<T, ServiceError>> + Send + 'a>> = match context {
+            Some((app, session)) => {
+                let call = Interactive { app: app.clone(), session, pause };
+                let number = conn.shared.next_call.fetch_add(1, Ordering::SeqCst);
+                conn.shared.calls.lock().unwrap_or_else(|e| e.into_inner()).insert(number, call.clone());
+                _registered = Some(Registered(&conn.shared, number));
+                Box::pin(runtime::SINK.scope(sink, CALL.scope(call, work)))
+            }
+            None => {
+                _registered = None;
+                Box::pin(runtime::SINK.scope(sink, work))
+            }
+        };
+        // The idle clock is `timeout` (progress and forms move it); the whole call may last 10 minutes.
+        let cap = timeout.max(Duration::from_secs(600));
+        let waited = tokio::time::timeout(cap, async {
+            loop {
+                let due = *clock.borrow_and_update();
+                tokio::select! {
+                    result = &mut work => return Some(result),
+                    _ = async { match due { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => return None,
+                    _ = clock.changed() => {}
                 }
             }
         })
         .await;
-        match res {
-            // The server answered (perhaps with a JSON-RPC error): the connection is fine.
-            Ok(Ok(v)) => answer(v),
-            // Connect again next time instead of failing every later call until the config changes.
-            Ok(Err(e)) => {
-                conn.close(&format!("{e:#}"));
-                Err(e)
-            }
-            // A late answer is dropped. A stdio server with other calls running keeps going; one
-            // with none is started again next time (it may be stuck).
-            Err(_) => {
-                if let Conn::Stdio(io) = &**conn {
-                    if io.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-                        conn.close("it stopped answering");
-                    }
+        match waited {
+            Ok(Some(Ok(v))) => Ok(v),
+            Ok(Some(Err(e))) => {
+                if matches!(e, ServiceError::TransportSend(_) | ServiceError::TransportClosed | ServiceError::ResponseTooLarge { .. }) {
+                    conn.close();
                 }
-                bail!("no answer within {}s", timeout.as_secs())
+                Err(match e {
+                    ServiceError::McpError(e) => anyhow!("{}", e.message),
+                    ServiceError::TransportClosed if conn.shared.oversize.swap(false, Ordering::SeqCst) => anyhow!("the server's answer is over {} MB", MAX_MESSAGE / 1024 / 1024),
+                    ServiceError::ResponseTooLarge { .. } => anyhow!("the server's answer is over {} MB", MAX_MESSAGE / 1024 / 1024),
+                    e if e.is_authorization_required() => anyhow!("the server needs sign-in: {}", auth::login_hint(&self.cfg.name)),
+                    e => anyhow!("{e}"),
+                })
             }
-        }
-    }
-
-    /// POST a message (streamable HTTP): the answer is JSON or an event stream of JSON messages,
-    /// read up to MAX_MESSAGE.
-    async fn post(&self, msg: &Value, session: Option<&str>) -> Result<(Vec<Value>, Option<String>)> {
-        self.post_inner(msg, session, None).await
-    }
-
-    async fn post_inner(&self, msg: &Value, session: Option<&str>, context: Option<(&App, Uuid)>) -> Result<(Vec<Value>, Option<String>)> {
-        let url = self.cfg.url.as_deref().context("no url")?;
-        // The server's timeout counts only time spent waiting for it: an owner's answer to a form
-        // restarts it (below). The whole call stays under `request_inner`'s cap.
-        let mut deadline = tokio::time::Instant::now() + self.cfg.timeout;
-        let build = |token: Option<String>| {
-            let mut req = HTTP
-                .post(url)
-                .header("Accept", "application/json, text/event-stream")
-                .header("MCP-Protocol-Version", PROTOCOL)
-                .json(msg);
-            for (k, v) in &self.cfg.headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            if let Some(token) = token {
-                req = req.bearer_auth(token);
-            }
-            if let Some(s) = session {
-                req = req.header("Mcp-Session-Id", s);
-            }
-            req
-        };
-        let token = auth::bearer(self.cfg.oauth.as_ref(), &self.cfg.name, url, &self.auth).await?;
-        let send = |req: reqwest::RequestBuilder| tokio::time::timeout_at(deadline, req.send());
-        let mut resp = send(build(token)).await.context("the server didn't answer in time")?.context("contacting the server")?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            // Refresh once and retry with a fresh request (appending would send both tokens).
-            auth::expire(&self.auth).await;
-            if let Some(token) = auth::bearer(self.cfg.oauth.as_ref(), &self.cfg.name, url, &self.auth).await? {
-                resp = send(build(Some(token))).await.context("the server didn't answer in time")?.context("contacting the server after OAuth refresh")?;
-            }
-            anyhow::ensure!(resp.status() != reqwest::StatusCode::UNAUTHORIZED, "the server needs sign-in: {}", auth::login_hint(&self.cfg.name));
-        }
-        let status = resp.status();
-        let new_session = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).map(String::from);
-        let kind = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-        let mut body: Vec<u8> = Vec::new();
-        let streaming = status.is_success() && kind.contains("text/event-stream");
-        let wanted = msg.get("id");
-        // Notifications may return 202 without a body.
-        if status.is_success() && wanted.is_none() { return Ok((Vec::new(), new_session)); }
-        let mut processed = 0;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = tokio::time::timeout_at(deadline, stream.next()).await.context("the server didn't answer in time")? {
-            let chunk = chunk.context("reading the server's answer")?;
-            anyhow::ensure!(body.len() + chunk.len() <= MAX_MESSAGE, "the server's answer is over {} MB", MAX_MESSAGE / 1024 / 1024);
-            body.extend_from_slice(&chunk);
-            if streaming {
-                // Only dispatch complete SSE events; a response can arrive while the server
-                // deliberately keeps its connection open. Dropping it after the reply is valid.
-                let text = String::from_utf8_lossy(&body);
-                let normalized = text.replace("\r\n", "\n");
-                if let Some(end) = normalized.rfind("\n\n") {
-                    let events = sse_messages(&normalized[..end]);
-                    for event in events.iter().skip(processed) {
-                        if event.get("id") == wanted && event.get("method").is_none() {
-                            return Ok((vec![event.clone()], new_session));
-                        }
-                        if event.get("id").is_some() && event.get("method").is_some() {
-                            let result = if event["method"] == "elicitation/create" {
-                                if let Some((app, owner_session)) = context {
-                                    let result = crate::mcp_interaction::elicit(app, owner_session, &self.cfg.name, &event["id"], &event["params"]).await.unwrap_or_else(|_| json!({"action":"cancel"}));
-                                    deadline = tokio::time::Instant::now() + self.cfg.timeout;
-                                    json!({"jsonrpc":"2.0","id":event["id"],"result":result})
-                                } else { json!({"jsonrpc":"2.0","id":event["id"],"error":{"code":-32601,"message":"no active owner tool call"}}) }
-                            } else { json!({"jsonrpc":"2.0","id":event["id"],"error":{"code":-32601,"message":"not supported by zenbot"}}) };
-                            // Box the noninteractive nested POST to keep this async future finite.
-                            Box::pin(self.post_inner(&result, new_session.as_deref().or(session), None)).await?;
-                        }
-                    }
-                    processed = events.len();
+            // A late answer is dropped (rmcp cancels the request). A server with other calls
+            // running keeps going; one with none is started again next time (it may be stuck).
+            late => {
+                if conn.active.load(Ordering::SeqCst) <= 1 {
+                    conn.close();
+                }
+                match late {
+                    Ok(_) => bail!("timed out after {}s", timeout.as_secs()),
+                    Err(_) => bail!("no answer within {}s", cap.as_secs()),
                 }
             }
         }
-        let text = String::from_utf8_lossy(&body);
-        if !status.is_success() {
-            bail!("HTTP {status}: {}", zen_proto::head(&text, 300));
-        }
-        let body = if kind.contains("text/event-stream") { sse_messages(&text) } else if text.trim().is_empty() { Vec::new() } else { vec![serde_json::from_str(&text)?] };
-        Ok((body, new_session))
     }
 }
 
+fn params_of<P: serde::de::DeserializeOwned>(method: &str, value: Value) -> Result<P, ServiceError> {
+    serde_json::from_value(value).map_err(|e| ServiceError::McpError(McpError::invalid_params(format!("invalid parameters for {method}: {e}"), None)))
+}
 
-/// Revisions a server may answer `initialize` with. zenbot asks for `PROTOCOL`; a server that only
-/// speaks an older one answers with it, and the tools, resources and prompts it uses are the same.
-const ACCEPTED: [&str; 3] = [PROTOCOL, "2025-03-26", "2024-11-05"];
+fn json<R: serde::Serialize>(result: R) -> Result<Value, ServiceError> {
+    serde_json::to_value(result).map_err(|e| ServiceError::McpError(McpError::internal_error(e.to_string(), None)))
+}
+
 
 /// The command starting a stdio server: `program args` from `dir` (its cache folder), on the host,
 /// or with a sandbox (an agent's own server) inside it, with `dir` bound writable as its only
@@ -848,12 +949,6 @@ fn stdio_command(program: &str, args: &[String], dir: &std::path::Path, sandbox:
     }
 }
 
-fn validate_protocol(init: &Value) -> Result<()> {
-    anyhow::ensure!(init["protocolVersion"].as_str().is_some_and(|v| ACCEPTED.contains(&v)),
-        "unsupported MCP protocol version {}; zenbot supports {}", init["protocolVersion"], ACCEPTED.join(", "));
-    Ok(())
-}
-
 fn service_method(name: &str) -> Option<&'static str> {
     match name {
         "zen_resources_list" => Some("resources/list"),
@@ -861,7 +956,7 @@ fn service_method(name: &str) -> Option<&'static str> {
         "zen_resources_read" => Some("resources/read"),
         "zen_prompts_list" => Some("prompts/list"),
         "zen_prompts_get" => Some("prompts/get"),
-        _ => None,
+        other => runtime::method(other).or_else(|| events::method(other)),
     }
 }
 
@@ -876,52 +971,9 @@ fn service_entries(cfg: &ServerConfig, capabilities: &Value) -> Vec<ToolEntry> {
         server: cfg.name.clone(), name: name.into(), description: description.into(),
         schema: json!({"type":"object", "properties":properties, "required":required}),
         meta: Value::Null,
+        // Reading resources and prompts changes nothing.
+        annotations: json!({"readOnlyHint": true}),
     }).collect()
-}
-
-/// Removes a call's waiter when the call ends, answered or not.
-struct Forget(Arc<StdioConn>, i64);
-
-impl Drop for Forget {
-    fn drop(&mut self) {
-        let unanswered = self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1).is_some();
-        self.0.elicitation.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
-        if unanswered {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let io = self.0.clone();
-                let id = self.1;
-                runtime.spawn(async move {
-                    let _ = io.write(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id,"reason":"owner call ended or timed out"}})).await;
-                });
-            }
-        }
-    }
-}
-
-impl StdioConn {
-    fn usable(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst)
-    }
-}
-
-/// A JSON-RPC response's result, or its error.
-fn answer(v: Value) -> Result<Value> {
-    if let Some(e) = v.get("error") {
-        bail!("{}", e["message"].as_str().unwrap_or("error"));
-    }
-    Ok(v["result"].clone())
-}
-
-/// The JSON messages in a server-sent event stream (`data:` lines, events separated by a blank line).
-pub fn sse_messages(text: &str) -> Vec<Value> {
-    let mut out = Vec::new();
-    for event in text.replace("\r\n", "\n").split("\n\n") {
-        let data: Vec<&str> = event.lines().filter_map(|l| l.strip_prefix("data:")).map(|d| d.strip_prefix(' ').unwrap_or(d)).collect();
-        if let Ok(v) = serde_json::from_str::<Value>(&data.join("\n")) {
-            out.push(v);
-        }
-    }
-    out
 }
 
 /// Every server's tools (connecting the ones not yet connected, all at once), and what went wrong.
@@ -1055,7 +1107,7 @@ pub fn result_text(result: &Value) -> String {
     parts.join("\n")
 }
 
-async fn call(app: &App, session: Uuid, full: &str, args: &Value, who: &crate::agents::Agent) -> Result<tools::ToolOutput> {
+async fn call(app: &crate::AppState, session: Uuid, full: &str, args: &Value, who: &crate::agents::Agent) -> Result<tools::ToolOutput> {
     let t = lookup(full, who).await?;
     let args = if args.is_null() { json!({}) } else { args.clone() };
     let missing = missing_args(&t.schema, &args);
@@ -1068,12 +1120,12 @@ async fn call(app: &App, session: Uuid, full: &str, args: &Value, who: &crate::a
     let result = async {
         let (conn, _) = server.ensure().await?;
         if let Some(method) = service_method(&t.name) {
-            let mut result = server.request_inner(&conn, method, sent, Some((app, session))).await?;
+            let mut result = server.operate(&conn, method, sent, Some((app, session))).await?;
             // Resource contents and prompt messages are preserved as JSON, including metadata.
             if result.get("content").is_none() { result = json!({"structuredContent": result}); }
             Ok(result)
         } else {
-            server.request_inner(&conn, "tools/call", json!({ "name": t.name, "arguments": sent }), Some((app, session))).await
+            server.operate(&conn, "tools/call", json!({ "name": t.name, "arguments": sent }), Some((app, session))).await
         }
     }
     .await;
@@ -1093,7 +1145,15 @@ async fn call(app: &App, session: Uuid, full: &str, args: &Value, who: &crate::a
         }
     }
     let is_error = result["isError"] == true;
-    let ui = if is_error { None } else { server.cfg.plugin.as_ref().and_then(|p| ui_card(&p.name, &t, &args, &result)) };
+    let ui = if is_error {
+        None
+    } else if let Some(p) = &server.cfg.plugin {
+        ui_card(&p.name, &t, &args, &result)
+    } else if server.agent.is_none() {
+        remote_ui_card(&server.cfg.name, &t, &args, &result)
+    } else {
+        None
+    };
     Ok(tools::ToolOutput { content: text, is_error, content_blocks, saved_outputs, ui })
 }
 
@@ -1107,21 +1167,41 @@ const UI_RESULT_MAX: usize = 128 * 1024;
 /// call (`_meta.ui.visibility` absent or listing `model`). Strings are masked; a result over
 /// `UI_RESULT_MAX` loses its text (the model has it), and one still over it opens no UI.
 fn ui_card(plugin: &str, t: &ToolEntry, args: &Value, result: &Value) -> Option<Value> {
-    let declared = |m: &Value| m["ui"]["resourceUri"].as_str().or_else(|| m["ui/resourceUri"].as_str()).map(String::from);
-    let uri = declared(&t.meta).or_else(|| declared(&result["_meta"]))?;
-    if !uri.starts_with(&format!("ui://{plugin}/")) || uri.len() > 512 { return None; }
+    let uri = declared_ui(&t.meta).or_else(|| declared_ui(&result["_meta"]))?;
+    if !uri.starts_with(&format!("ui://{plugin}/")) { return None; }
+    app_card("plugin", plugin, uri, t, args, result)
+}
+
+/// The same for a connector's tool (connectors.rs): any `ui://` URI, but only the one the *tool*
+/// declares (never one the result names), which is also the only one `api_resource` will read.
+/// The card names its `server`.
+fn remote_ui_card(server: &str, t: &ToolEntry, args: &Value, result: &Value) -> Option<Value> {
+    let uri = declared_ui(&t.meta)?;
+    if !uri.starts_with("ui://") { return None; }
+    app_card("server", server, uri, t, args, result)
+}
+
+fn declared_ui(m: &Value) -> Option<String> {
+    m["ui"]["resourceUri"].as_str().or_else(|| m["ui/resourceUri"].as_str()).map(String::from)
+}
+
+fn app_card(key: &str, owner: &str, uri: String, t: &ToolEntry, args: &Value, result: &Value) -> Option<Value> {
+    if uri.len() > 512 { return None; }
     if t.meta["ui"]["visibility"].as_array().is_some_and(|v| !v.iter().any(|x| x == "model")) { return None; }
     let text: Vec<Value> = result["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "text").cloned().collect();
-    let mut card = json!({
-        "plugin": plugin, "tool": t.name, "uri": uri, "arguments": args,
-        "result": { "content": text, "structuredContent": result["structuredContent"], "_meta": result["_meta"] },
-    });
+    // A field the result doesn't have is left out, never `null`: an app's own SDK rejects a
+    // `tool-result` whose `structuredContent` or `_meta` is null (the real Excalidraw app did).
+    let mut shown = json!({ "content": text });
+    for field in ["structuredContent", "_meta"] {
+        if !result[field].is_null() { shown[field] = result[field].clone(); }
+    }
+    let mut card = json!({ key: owner, "tool": t.name, "uri": uri, "arguments": args, "result": shown });
     mask_strings(&mut card);
     if card.to_string().len() > UI_RESULT_MAX {
         card["result"].as_object_mut()?.remove("content");
     }
     if card.to_string().len() > UI_RESULT_MAX {
-        tracing::warn!("plugin `{plugin}` tool `{}`: UI result over {UI_RESULT_MAX} bytes; not drawn inline", t.name);
+        tracing::warn!("`{owner}` tool `{}`: UI result over {UI_RESULT_MAX} bytes; not drawn inline", t.name);
         return None;
     }
     Some(card)
@@ -1168,7 +1248,7 @@ pub fn call_spec() -> Value {
 
 /// Run `find_tools`, `load_tool` or `call_tool` for agent `who`, over the servers it may use. None
 /// for other tools.
-pub async fn run_tool(app: &App, session: Uuid, who: &crate::agents::Agent, name: &str, args: &Value) -> Option<tools::ToolOutput> {
+pub async fn run_tool(app: &crate::AppState, session: Uuid, who: &crate::agents::Agent, name: &str, args: &Value) -> Option<tools::ToolOutput> {
     let (content, is_error) = match name {
         "find_tools" => find(args["query"].as_str().unwrap_or(""), who).await,
         "load_tool" => match lookup(args["name"].as_str().unwrap_or(""), who).await {
@@ -1211,7 +1291,7 @@ pub async fn plugin_tools(plugin: &str) -> Result<Vec<ToolEntry>> {
 pub async fn plugin_request(plugin: &str, method: &str, params: Value) -> Result<Value> {
     let server = plugin_server(plugin).await?;
     let (conn, _) = server.ensure().await?;
-    server.request(&conn, method, params).await
+    server.operate(&conn, method, params, None).await
 }
 
 /// Configured servers and cached tool counts; status never starts a process or contacts a server.
@@ -1223,24 +1303,41 @@ pub async fn status() -> Value {
     };
     let mut counts = HashMap::new();
     let mut logins = HashMap::new();
+    let mut protocols = HashMap::new();
+    let (mut tasks, mut subscriptions) = (HashMap::new(), HashMap::new());
     for server in servers {
         if let Some(state) = server.cfg.url.as_deref().and_then(|u| auth::login_state(&server.cfg.name, u)) {
             logins.insert(server.cfg.name.clone(), state);
         }
         if let Ok(state) = server.state.try_lock() {
             counts.insert(server.cfg.name.clone(), state.tools.len());
+            if let Some(protocol) = &state.protocol { protocols.insert(server.cfg.name.clone(), protocol.clone()); }
+            if let Some(conn) = &state.conn {
+                // What is running or followed on the server now (runtime.rs).
+                let (open, subscribed) = (conn.shared.hub.open_tasks(), conn.shared.hub.subscribed());
+                if !open.is_empty() { tasks.insert(server.cfg.name.clone(), open); }
+                if !subscribed.is_empty() { subscriptions.insert(server.cfg.name.clone(), subscribed); }
+            }
             if let Some(error) = &state.error { problems.push(format!("server `{}`: {error}", server.cfg.name)); }
         } else {
             counts.insert(server.cfg.name.clone(), 0);
         }
     }
-    json!({ "config": config_path(), "servers": counts, "login": logins, "problems": problems })
+    json!({ "config": config_path(), "servers": counts, "protocol": protocols, "login": logins, "tasks": tasks, "subscriptions": subscriptions, "problems": problems })
 }
 
 /// A server's configuration, as mcp.json has it now.
 async fn server_config(name: &str) -> Option<ServerConfig> {
     refresh().await;
     REGISTRY.lock().await.servers.get(name).map(|s| s.cfg.clone())
+}
+
+/// The address of zenbot's client metadata document the kernel serves at `login::DOCUMENT_PATH`:
+/// the kernel-wide `ZEN_MCP_CLIENT_METADATA_URL`, else one a server's `oauth` names.
+pub(crate) async fn client_metadata() -> Option<Value> {
+    refresh().await;
+    let configured: Vec<String> = REGISTRY.lock().await.servers.values().filter_map(|s| s.cfg.oauth.as_ref()?.client_metadata_url.clone()).collect();
+    login::document_for(std::env::var("ZEN_MCP_CLIENT_METADATA_URL").ok().into_iter().chain(configured))
 }
 
 /// After a login: drop the server's cached token and connection, and retry it at once.
@@ -1257,7 +1354,7 @@ mod tests {
     use super::*;
 
     fn entry(meta: Value) -> ToolEntry {
-        ToolEntry { server: "plugin-fit".into(), name: "today".into(), description: String::new(), schema: json!({}), meta }
+        ToolEntry { server: "plugin-fit".into(), name: "today".into(), description: String::new(), schema: json!({}), meta, annotations: Value::Null }
     }
 
     #[test]
@@ -1292,116 +1389,278 @@ mod tests {
         assert!(ui_card("fit", &t, &json!({}), &huge).is_none());
     }
 
-    fn http_server(url: &str) -> Server {
-        let (configs, problems) = parse_config(&json!({"mcpServers":{"fixture":{"url":url}}}).to_string());
-        assert!(problems.is_empty());
-        Server { cfg: configs[0].clone(), agent: None, next_id: AtomicI64::new(1), state: Mutex::default(), auth: Mutex::default() }
+    #[test]
+    fn a_connectors_app_is_the_one_its_tool_declares() {
+        let result = json!({ "content": [{ "type": "text", "text": "x" }], "structuredContent": { "n": 1 } });
+        let mut t = entry(json!({ "ui": { "resourceUri": "ui://weather/app.html" } }));
+        t.server = "weather".into();
+        let card = remote_ui_card("weather", &t, &json!({ "city": "SP" }), &result).expect("a card");
+        assert_eq!((card["server"].as_str(), card["uri"].as_str()), (Some("weather"), Some("ui://weather/app.html")));
+        assert!(card.get("plugin").is_none(), "it isn't a plugin's");
+        assert!(card["result"].get("_meta").is_none(), "a result without _meta has none, not null (apps' SDKs reject null)");
+        let bare = json!({ "content": [{ "type": "text", "text": "x" }] });
+        let card = remote_ui_card("weather", &t, &json!({}), &bare).expect("a card");
+        assert!(card["result"].get("structuredContent").is_none() && card["result"].get("_meta").is_none());
+        // A URI only the result names is not drawn: api_resource would refuse it.
+        let by_result = json!({ "content": [], "_meta": { "ui": { "resourceUri": "ui://weather/other.html" } } });
+        assert!(remote_ui_card("weather", &entry(json!(null)), &json!({}), &by_result).is_none());
+        // Only ui://, and not a tool made for the app alone.
+        assert!(remote_ui_card("weather", &entry(json!({ "ui": { "resourceUri": "https://evil.example/x" } })), &json!({}), &result).is_none());
+        assert!(remote_ui_card("weather", &entry(json!({ "ui": { "resourceUri": "ui://w/a", "visibility": ["app"] } })), &json!({}), &result).is_none());
     }
 
-    #[tokio::test]
-    async fn http_sse_returns_reply_before_stream_closes() {
-        use tokio::io::AsyncReadExt;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let task = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 4096];
-            let _ = socket.read(&mut request).await.unwrap();
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
-            // Ignore unrelated notifications/responses and require a complete event.
-            socket.write_all(b"data: {\"method\":\"notifications/message\"}\n\ndata: {\"id\":99,\"result\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\r\n").await.unwrap();
-            tokio::task::yield_now().await;
-            socket.write_all(b"\r\n").await.unwrap();
-            std::future::pending::<()>().await;
-        });
-        let server = http_server(&url);
-        let result = tokio::time::timeout(Duration::from_secs(2), server.post(&json!({"id":1,"method":"tools/call"}), None)).await;
-        task.abort();
-        assert_eq!(result.unwrap().unwrap().0[0]["result"]["ok"], true);
-    }
+    use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitationAction, InputRequest, InputRequests, InputRequiredResult, ListToolsResult, ServerCapabilities, ServerConfig, Tool};
+    use rmcp::{ServerHandler, ServiceExt};
 
-    #[tokio::test]
-    async fn tool_listing_follows_more_than_twenty_pages_and_rejects_repeated_cursor() {
-        use tokio::io::AsyncReadExt;
-        for repeated in [false, true] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-            let task = tokio::spawn(async move {
-                for index in 0..25 {
-                    let (socket, _) = listener.accept().await.unwrap();
-                    let mut socket = BufReader::new(socket);
-                    let mut length = 0;
-                    loop {
-                        let mut line = String::new();
-                        socket.read_line(&mut line).await.unwrap();
-                        if line == "\r\n" { break; }
-                        if let Some((name, value)) = line.split_once(':') {
-                            if name.eq_ignore_ascii_case("content-length") { length = value.trim().parse().unwrap(); }
-                        }
-                    }
-                    let mut body = vec![0; length];
-                    socket.read_exact(&mut body).await.unwrap();
-                    let message: Value = serde_json::from_slice(&body).unwrap();
-                    let mut result = json!({"tools":[{"name":format!("page_{index}"),"inputSchema":{"type":"object"}}]});
-                    if index < 24 { result["nextCursor"] = json!(if repeated { "same".into() } else { format!("page_{}", index + 1) }); }
-                    let response = json!({"jsonrpc":"2.0","id":message["id"],"result":result}).to_string();
-                    socket.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
-                    if repeated && index == 1 { break; }
-                }
-            });
-            let server = http_server(&url);
-            let conn = Arc::new(Conn::Http { session: std::sync::Mutex::new(None), closed: AtomicBool::new(false) });
-            let result = server.list_tools(&conn).await;
-            if repeated { assert!(result.unwrap_err().to_string().contains("repeated")); }
-            else { assert_eq!(result.unwrap().len(), 25); }
-            task.await.unwrap();
+    /// The SDK's own server, as a fixture: tools `echo`, `secret` (for include/exclude), `ask_legacy`
+    /// (a form as a `elicitation/create` request) and `ask_mrtr` (a form as an `input_required`
+    /// result). `Fixture(true)` is a server from before 2026: it knows no `server/discover`.
+    #[derive(Clone)]
+    struct Fixture(bool);
+
+    fn form(message: &str) -> ElicitRequestParams {
+        ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: message.into(),
+            requested_schema: serde_json::from_value(json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]})).unwrap(),
         }
     }
 
-    #[test]
-    fn validates_protocol_and_preserves_structured_content_with_text() {
-        assert!(validate_protocol(&json!({"protocolVersion":PROTOCOL})).is_ok());
-        assert!(validate_protocol(&json!({"protocolVersion":"2025-03-26"})).is_ok());
-        assert!(validate_protocol(&json!({"protocolVersion":"2099-01-01"})).is_err());
-        assert!(validate_protocol(&json!({})).is_err());
-        let text = result_text(&json!({"content":[{"type":"text","text":"summary"}],"structuredContent":{"value":42}}));
-        assert!(text.contains("summary") && text.contains("42"));
+    impl ServerHandler for Fixture {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn discover(&self, _: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<rmcp::model::DiscoverResult, McpError> {
+            if self.0 {
+                return Err(McpError::method_not_found::<rmcp::model::DiscoverRequestMethod>());
+            }
+            Ok(rmcp::model::DiscoverResult::from_server_info(self.supported_protocol_versions().into_owned(), self.get_info()))
+        }
+
+        async fn list_tools(&self, _: Option<rmcp::model::PaginatedRequestParams>, _: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<ListToolsResult, McpError> {
+            let schema = Arc::new(json!({"type":"object"}).as_object().unwrap().clone());
+            Ok(ListToolsResult::with_all_items(["echo", "secret", "ask_legacy", "ask_mrtr"].map(|n| Tool::new(n, format!("The {n} tool."), schema.clone())).to_vec()))
+        }
+
+        async fn call_tool(&self, request: CallToolRequestParams, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResponse, McpError> {
+            let text = |t: String| Ok(CallToolResult::success(vec![ContentBlock::text(t)]).into());
+            match request.name.as_ref() {
+                "echo" => text(format!("echo: {}", request.arguments.unwrap_or_default().get("message").and_then(Value::as_str).unwrap_or(""))),
+                "ask_legacy" => {
+                    let answer = context.peer.create_elicitation(form("Name?")).await.map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    text(format!("{:?}: {}", answer.action, answer.content.unwrap_or_default()))
+                }
+                "ask_mrtr" => match request.input_responses.as_ref().and_then(|r| r.get("who")) {
+                    None => {
+                        let mut ask = InputRequests::new();
+                        ask.insert("who".into(), InputRequest::Elicitation(rmcp::model::ElicitRequest::new(form("Name?"))));
+                        Ok(InputRequiredResult::new(Some(ask), Some("round-1".into())).into())
+                    }
+                    Some(answer) => text(format!("{} {}: {}", request.request_state.unwrap_or_default(), answer["action"], answer["content"])),
+                },
+                _ => Err(McpError::invalid_params("unknown tool", None)),
+            }
+        }
     }
 
-    #[test]
-    fn service_entries_are_capability_scoped() {
-        let server = http_server("http://127.0.0.1/mcp");
-        let entries = service_entries(&server.cfg, &json!({"resources":{},"prompts":{}}));
-        assert_eq!(entries.len(), 5);
-        assert!(service_entries(&server.cfg, &json!({"tools":{}})).is_empty());
-        assert_eq!(service_method("zen_resources_read"), Some("resources/read"));
-        let read = entries.iter().find(|t| t.name == "zen_resources_read").unwrap();
-        assert_eq!(missing_args(&read.schema, &json!({})), vec!["uri"]);
+    fn server_for(config: Value) -> Server {
+        let (configs, problems) = parse_config(&json!({"mcpServers":{"fixture": config}}).to_string());
+        assert!(problems.is_empty(), "{problems:?}");
+        Server { cfg: configs[0].clone(), agent: None, state: Mutex::default(), auth: Arc::default() }
     }
 
-    /// Launch fastmcp_fixture.py separately; this test exercises the real reference server.
+    /// The fixture on one end of an in-memory pipe, zenbot's client on the other.
+    async fn connect_pipe(server: &Server, legacy: bool) -> Arc<Conn> {
+        let (server_end, client_end) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            if let Ok(running) = Fixture(legacy).serve(server_end).await { let _ = running.waiting().await; }
+        });
+        server.open(client_end, None, None, Arc::new(Shared::default())).await.unwrap()
+    }
+
+    async fn echo(server: &Server, conn: &Arc<Conn>) -> String {
+        let result = server.operate(conn, "tools/call", json!({"name":"echo","arguments":{"message":"hi"}}), None).await.unwrap();
+        result_text(&result)
+    }
+
     #[tokio::test]
-    #[ignore]
-    async fn fastmcp_reference_interoperability() {
-        let server = http_server(&std::env::var("MCP_FASTMCP_URL").expect("set MCP_FASTMCP_URL to the fixture /mcp URL"));
-        let conn = Arc::new(Conn::Http { session: std::sync::Mutex::new(None), closed: AtomicBool::new(false) });
-        let init = server.request(&conn, "initialize", json!({"protocolVersion":PROTOCOL,"capabilities":{},"clientInfo":{"name":"zenbot-test","version":"1"}})).await.unwrap();
-        validate_protocol(&init).unwrap();
-        server.notify(&conn, "notifications/initialized", json!({})).await.unwrap();
-        let tools = server.list_tools(&conn).await.unwrap();
-        assert!(tools.iter().any(|t| t.name == "echo"));
-        let echo = server.request(&conn, "tools/call", json!({"name":"echo","arguments":{"message":"reference"}})).await.unwrap();
-        assert!(result_text(&echo).contains("reference"));
-        let image = server.request(&conn, "tools/call", json!({"name":"image","arguments":{}})).await.unwrap();
-        assert!(image["content"].as_array().unwrap().iter().any(crate::media::validate_image_block));
-        let resources = server.request(&conn, "resources/list", json!({})).await.unwrap();
-        assert!(resources["resources"].as_array().unwrap().iter().any(|r| r["uri"] == "fixture://greeting"));
-        let read = server.request(&conn, "resources/read", json!({"uri":"fixture://greeting"})).await.unwrap();
-        assert_eq!(read["contents"][0]["text"], "hello from FastMCP");
-        let prompts = server.request(&conn, "prompts/list", json!({})).await.unwrap();
-        assert!(prompts["prompts"].as_array().unwrap().iter().any(|r| r["name"] == "greet"));
-        let prompt = server.request(&conn, "prompts/get", json!({"name":"greet","arguments":{"name":"owner"}})).await.unwrap();
-        assert!(prompt.to_string().contains("owner"));
+    async fn a_2026_server_is_spoken_to_in_2026() {
+        let server = server_for(json!({"command":"unused"}));
+        let conn = connect_pipe(&server, false).await;
+        assert_eq!(conn.protocol, "2026-07-28");
+        assert!(conn.capabilities().get("tools").is_some());
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+        let tools: Vec<String> = server.list_tools(&conn).await.unwrap().into_iter().map(|t| t.name).collect();
+        assert_eq!(tools, ["echo", "secret", "ask_legacy", "ask_mrtr"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_from_before_2026_is_spoken_to_in_2025_11_25() {
+        let server = server_for(json!({"command":"unused"}));
+        let conn = connect_pipe(&server, true).await;
+        assert_eq!(conn.protocol, "2025-11-25");
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+    }
+
+    /// The e2e fixture server (scripts/e2e/mcp_server.py) speaks 2025-06-18 only and answers
+    /// `server/discover` with "unknown method", as servers of that era do.
+    fn old_server_script() -> String {
+        format!("{}/../../scripts/e2e/mcp_server.py", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[tokio::test]
+    async fn an_old_stdio_server_is_spoken_to_in_2025_06_18_over_a_real_process() {
+        let dir = crate::test_util::TestDir::new("mcp-old-stdio");
+        let server = server_for(json!({"command":"unused"}));
+        let child = tokio::process::Command::new("python3").arg(old_server_script()).current_dir(&*dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).kill_on_drop(true).spawn().unwrap();
+        let conn = server.open_stdio(child, None).await.unwrap();
+        assert_eq!(conn.protocol, "2025-06-18");
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+        let names: Vec<String> = server.list_tools(&conn).await.unwrap().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["echo", "add", "slow", "huge"]);
+        // A server's error is the call's, the connection stays.
+        let error = server.operate(&conn, "tools/call", json!({"name":"nope","arguments":{}}), None).await.unwrap_err();
+        assert!(format!("{error:#}").contains("unknown tool"), "{error:#}");
+        assert!(conn.usable());
+        // A message past the limit fails the call, and the next one starts a new session.
+        let big = server.operate(&conn, "tools/call", json!({"name":"huge","arguments":{}}), None).await.unwrap_err();
+        assert!(format!("{big:#}").contains("over 8 MB"), "{big:#}");
+        assert!(!conn.usable());
+    }
+
+    #[tokio::test]
+    async fn an_old_http_server_is_spoken_to_in_2025_06_18_and_a_slow_call_times_out() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let script = tokio::process::Command::new("python3").arg(old_server_script()).args(["--http", &port.to_string()]).stdin(Stdio::null()).kill_on_drop(true).spawn().unwrap();
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let server = server_for(json!({"url": format!("http://127.0.0.1:{port}/mcp"), "headers": {"X-Zen-Test": "1"}, "timeout_s": 1, "exclude": ["huge"]}));
+        let (conn, tools) = server.connect().await.unwrap();
+        assert_eq!(conn.protocol, "2025-06-18");
+        assert_eq!(tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["echo", "add", "slow"], "exclude applies");
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+        let slow = server.operate(&conn, "tools/call", json!({"name":"slow","arguments":{"seconds":3}}), None).await.unwrap_err();
+        assert!(format!("{slow:#}").contains("timed out after 1s"), "{slow:#}");
+        assert!(!conn.usable(), "a call that timed out on a server with nothing else running starts it anew");
+        drop(script);
+    }
+
+    #[tokio::test]
+    async fn a_2026_http_server_is_spoken_to_in_2026() {
+        use rmcp::transport::streamable_http_server::{session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService};
+        let service = StreamableHttpService::new(|| Ok(Fixture(false)), Arc::new(LocalSessionManager::default()), StreamableHttpServerConfig::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { let _ = axum::serve(listener, axum::Router::new().nest_service("/mcp", service)).await; });
+        let server = server_for(json!({"url": url, "include": ["echo"]}));
+        let (conn, tools) = server.connect().await.unwrap();
+        assert_eq!(conn.protocol, "2026-07-28");
+        assert_eq!(tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["echo"], "include applies");
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+        task.abort();
+    }
+
+    /// A resource that asks for a token (401 with the metadata's address), an authorization server
+    /// that hands one to a client with a secret, and the fixture behind them.
+    #[tokio::test]
+    async fn a_client_credentials_server_is_reached_with_the_token_the_grant_fetched() {
+        use axum::{extract::Request, http::StatusCode, middleware::{self, Next}, response::IntoResponse, routing::{get, post}, Json};
+        use rmcp::transport::streamable_http_server::{session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService};
+        let service = StreamableHttpService::new(|| Ok(Fixture(false)), Arc::new(LocalSessionManager::default()), StreamableHttpServerConfig::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (meta, prm) = (json!({"issuer": base, "token_endpoint": format!("{base}/token"), "token_endpoint_auth_methods_supported": ["client_secret_post"]}),
+            json!({"resource": format!("{base}/mcp"), "authorization_servers": [base]}));
+        let challenge = format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"");
+        let gate = move |request: Request, next: Next| {
+            let challenge = challenge.clone();
+            async move {
+                if request.headers().get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer the-access-token") { return next.run(request).await; }
+                (StatusCode::UNAUTHORIZED, [("www-authenticate", challenge)]).into_response()
+            }
+        };
+        let app = axum::Router::new()
+            .nest_service("/mcp", service).layer(middleware::from_fn(gate))
+            .route("/.well-known/oauth-protected-resource/mcp", get(move || async move { Json(prm) }))
+            .route("/.well-known/oauth-authorization-server", get(move || async move { Json(meta) }))
+            .route("/token", post(|axum::Form(f): axum::Form<HashMap<String, String>>| async move {
+                if f.get("client_secret").map(String::as_str) == Some("s3cret") && f.get("grant_type").map(String::as_str) == Some("client_credentials") {
+                    Json(json!({"access_token": "the-access-token", "token_type": "Bearer", "expires_in": 3600})).into_response()
+                } else { StatusCode::BAD_REQUEST.into_response() }
+            }));
+        let task = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let server = server_for(json!({"url": format!("{base}/mcp"), "oauth": {"grant": "client_credentials", "client_id": "zen", "client_secret": "s3cret"}}));
+        let (conn, _) = server.connect().await.unwrap();
+        assert_eq!(echo(&server, &conn).await, "echo: hi");
+        let wrong = server_for(json!({"url": format!("{base}/mcp"), "oauth": {"grant": "client_credentials", "client_id": "zen", "client_secret": "nope"}}));
+        assert!(wrong.connect().await.is_err(), "a wrong secret gets no token and so no server");
+        task.abort();
+    }
+
+    /// A 403 `insufficient_scope` fails the call with what to do, and keeps the scope for the next login.
+    #[tokio::test]
+    async fn a_403_insufficient_scope_says_how_to_sign_in_again_and_keeps_the_scope() {
+        use axum::{http::StatusCode, response::IntoResponse};
+        let app = axum::Router::new().fallback(|| async {
+            (StatusCode::FORBIDDEN, [("www-authenticate", r#"Bearer error="insufficient_scope", scope="files:read files:write""#)]).into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let (configs, problems) = parse_config(&json!({"mcpServers":{"stepup-http": {"url": url}}}).to_string());
+        assert!(problems.is_empty(), "{problems:?}");
+        let server = Server { cfg: configs[0].clone(), agent: None, state: Mutex::default(), auth: Arc::default() };
+        let error = format!("{:#}", server.connect().await.err().expect("refused"));
+        assert!(error.contains("needs more access") && error.contains("files:write") && error.contains("zen mcp login stepup-http"), "{error}");
+        assert_eq!(auth::required_scope("stepup-http").as_deref(), Some("files:read files:write"));
+        let _ = std::fs::remove_file(auth::directory().join("stepup-http.scope"));
+        task.abort();
+    }
+
+    /// Waits for the form a call put to the owner and answers it (`zen mcp-respond`).
+    async fn owner_answers(db: &sqlx::SqlitePool, session: Uuid, name: &str) -> String {
+        let id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(id) = sqlx::query_scalar::<_, Uuid>("SELECT id FROM mcp_interactions WHERE session_id=$1 AND status='pending'").bind(session).fetch_optional(db).await.unwrap() { break id; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the form reached the owner");
+        crate::mcp_interaction::respond(db, id, &json!({"action":"accept","content":{"name":name}})).await.unwrap();
+        sqlx::query_scalar::<_, String>("SELECT message FROM mcp_interactions WHERE id=$1").bind(id).fetch_one(db).await.unwrap()
+    }
+
+    /// A form reaches the owner and its answer the server, both as the legacy request (2025-11-25)
+    /// and as an MRTR `input_required` round (2026-07-28); a form with no owner behind the call is refused.
+    #[tokio::test]
+    async fn forms_reach_the_owner_by_request_and_by_mrtr() {
+        let (_dir, db) = crate::test_util::database().await;
+        let app = crate::test_util::app(db.clone());
+        let session = Uuid::new_v4();
+        sqlx::query("INSERT INTO sessions(id,model) VALUES($1,'faux/smoke')").bind(session).execute(&db).await.unwrap();
+        for (legacy, tool, expect) in [
+            (true, "ask_legacy", "Accept: {\"name\":\"Jo\"}"),
+            (false, "ask_mrtr", "round-1 \"accept\": {\"name\":\"Jo\"}"),
+        ] {
+            let server = Arc::new(server_for(json!({"command":"unused", "timeout_s": 5})));
+            let conn = connect_pipe(&server, legacy).await;
+            let call = {
+                let (server, conn, app) = (server.clone(), conn.clone(), app.clone());
+                tokio::spawn(async move { server.operate(&conn, "tools/call", json!({"name":tool,"arguments":{}}), Some((&app, session))).await })
+            };
+            let message = owner_answers(&db, session, "Jo").await;
+            assert_eq!(message, "Name?");
+            assert_eq!(result_text(&call.await.unwrap().unwrap()), expect, "{tool}");
+            assert_eq!(conn.shared.calls.lock().unwrap().len(), 0, "the call is forgotten");
+        }
+        // No owner behind the call (a plugin's UI, discovery): the form is refused, not guessed.
+        let server = server_for(json!({"command":"unused"}));
+        let conn = connect_pipe(&server, true).await;
+        let refused = server.operate(&conn, "tools/call", json!({"name":"ask_legacy","arguments":{}}), None).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("unambiguous"), "{refused:#}");
+        let _ = ElicitationAction::Accept;
     }
 
     #[test]
@@ -1427,17 +1686,6 @@ mod tests {
         assert!(problems.iter().any(|p| p.contains("bad name")));
         assert!(problems.iter().any(|p| p.contains("either `command`")));
         assert!(parse_config("{").1[0].contains("not valid JSON"));
-    }
-
-    #[tokio::test]
-    async fn a_line_past_the_limit_is_an_error() {
-        let mut r = BufReader::new(&b"{\"a\":1}\nshort\n0123456789abcdef\nlast"[..]);
-        assert_eq!(read_line_capped(&mut r, 10).await.unwrap().unwrap(), b"{\"a\":1}");
-        assert_eq!(read_line_capped(&mut r, 10).await.unwrap().unwrap(), b"short");
-        assert!(read_line_capped(&mut r, 10).await.unwrap_err().to_string().contains("over"));
-        let mut r = BufReader::new(&b"last"[..]);
-        assert_eq!(read_line_capped(&mut r, 10).await.unwrap().unwrap(), b"last");
-        assert_eq!(read_line_capped(&mut r, 10).await.unwrap(), None);
     }
 
     /// An agent's own server starts in its bubblewrap sandbox (never on the host); a global one as
@@ -1511,10 +1759,21 @@ mod tests {
     }
 
     #[test]
-    fn sse_and_results_are_read() {
-        let msgs = sse_messages("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\ndata: {\"id\":2}\r\n\r\n");
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0]["id"], 1);
+    fn resource_and_prompt_operations_follow_capabilities_include_and_exclude() {
+        let server = server_for(json!({"command":"x"}));
+        let entries = service_entries(&server.cfg, &json!({"resources":{},"prompts":{}}));
+        assert_eq!(entries.len(), 5);
+        assert!(service_entries(&server.cfg, &json!({"tools":{}})).is_empty());
+        assert_eq!(service_method("zen_resources_read"), Some("resources/read"));
+        let read = entries.iter().find(|t| t.name == "zen_resources_read").unwrap();
+        assert_eq!(missing_args(&read.schema, &json!({})), vec!["uri"]);
+        let narrowed = server_for(json!({"command":"x", "include": ["zen_prompts_get", "echo"], "exclude": ["echo"]}));
+        let names: Vec<String> = service_entries(&narrowed.cfg, &json!({"resources":{},"prompts":{}})).into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["zen_prompts_get"]);
+    }
+
+    #[test]
+    fn results_are_read() {
         let r = json!({ "content": [{ "type": "text", "text": "hello" }, { "type": "image", "data": "…" }] });
         assert_eq!(result_text(&r), "hello\n[image rejected: invalid encoding, unsupported format, or too large]");
         assert_eq!(result_text(&json!({ "content": [], "structuredContent": { "a": 1 } })), "{\n  \"a\": 1\n}");
@@ -1522,7 +1781,7 @@ mod tests {
 
     #[test]
     fn tools_rank_by_name_then_description_and_args_are_checked() {
-        let t = |server: &str, name: &str, d: &str| ToolEntry { server: server.into(), name: name.into(), description: d.into(), schema: json!({}), meta: Value::Null };
+        let t = |server: &str, name: &str, d: &str| ToolEntry { server: server.into(), name: name.into(), description: d.into(), schema: json!({}), meta: Value::Null, annotations: Value::Null };
         let all = vec![t("cal", "list_events", "List calendar events"), t("mail", "send_email", "Send an email"), t("mail", "search", "Search email by sender")];
         let r = rank(&all, "send email", 5);
         assert_eq!(r[0].full(), "mail_send_email");

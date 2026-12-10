@@ -14,7 +14,14 @@ axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", features = ["serde"] }
 dom_smoothie = "0.18"
 futures-util = "0.3"
+# The official MCP SDK (docs/adr/0004-native-mcp-client.md): the client side only. Its HTTP transport
+# brings its own reqwest 0.13 (aws-lc-rs, platform root certificates); the rest of zend stays on 0.12.
+# Names the 0.13 types rmcp's HTTP transport takes (the client we hand it, its headers).
+reqwest13 = { package = "reqwest", version = "0.13", default-features = false }
+rmcp = { version = "3.13", default-features = false, features = ["client", "elicitation", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"] }
 htmd = "0.5"
+# Signs the client assertion of private_key_jwt (mcp/ext_auth.rs); already in the build through rustls.
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -37,3 +44,7 @@ flate2 = "1"
 
 [build-dependencies]
 cc = "1"
+
+[dev-dependencies]
+# MCP servers for the client's tests: the SDK's own server side, in process (stdio-like and HTTP).
+rmcp = { version = "3.13", default-features = false, features = ["client", "server", "transport-streamable-http-server", "skills-fs"] }

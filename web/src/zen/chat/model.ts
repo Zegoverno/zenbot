@@ -57,6 +57,49 @@ export function asked(list: Entry[], qs: Question[]): boolean {
   return false;
 }
 
+/** What a running MCP tool call reports (live `mcp_progress` and `mcp_task` events, never on the tape):
+ *  its progress (`progress` of `total`, a `message`) and, when the server made it a task, the task's state. */
+export interface Gauge {
+  server: string;
+  tool: string;
+  progress?: number;
+  total?: number;
+  message?: string;
+  task?: { id: string; status: string; message?: string };
+}
+
+type McpEvent =
+  | { type: 'mcp_progress'; server: string; tool: string; progress: number; total?: number; message?: string }
+  | { type: 'mcp_task'; server: string; tool: string; task_id: string; status: string; message?: string };
+
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+
+/** The gauges after a live MCP event: the call's own is updated, or added. Texts are cleaned (they come from a server). */
+export function gaugeAfter(list: Gauge[], e: McpEvent): Gauge[] {
+  if (typeof e.server !== 'string' || typeof e.tool !== 'string') return list;
+  const at = list.findIndex((g) => g.server === e.server && g.tool === e.tool);
+  const g: Gauge = at >= 0 ? { ...list[at] } : { server: e.server, tool: e.tool };
+  if (e.type === 'mcp_progress') {
+    g.progress = num(e.progress);
+    g.total = num(e.total);
+    g.message = typeof e.message === 'string' ? clean(e.message) : undefined;
+  } else {
+    g.task = { id: String(e.task_id), status: clean(String(e.status)), ...(typeof e.message === 'string' ? { message: clean(e.message) } : {}) };
+  }
+  return at >= 0 ? list.map((x, i) => (i === at ? g : x)) : [...list, g];
+}
+
+/** Whether a tool call named `name` (`<server>__<tool>`, or the engine's own prefix before that) is this gauge's call. */
+export const gaugeOf = (g: Gauge, name: string) => name === g.tool || name.endsWith(`__${g.tool}`);
+
+/** A gauge as a line: the message, then `3 of 10` or a percentage; and its task state. */
+export function gaugeText(g: Gauge): { text: string; pct: number | null; task: string } {
+  const pct = g.progress !== undefined && g.total ? Math.max(0, Math.min(100, (g.progress / g.total) * 100)) : null;
+  const count = g.progress === undefined ? '' : g.total ? `${g.progress} of ${g.total}` : String(g.progress);
+  const task = g.task ? `task ${g.task.status.replace(/_/g, ' ')}${g.task.message ? `: ${g.task.message}` : ''}` : '';
+  return { text: [g.message, count].filter(Boolean).join(' · '), pct, task };
+}
+
 /** An entry without its key (the list adds one). */
 export type New = Entry extends infer E ? (E extends { key: number } ? Omit<E, 'key'> : never) : never;
 
@@ -88,15 +131,19 @@ export function resultOf(m: Message): Result {
   return { lines, error: m.isError === true, ...(ui ? { ui } : {}) };
 }
 
-/** The MCP App on a tool-result message, if it is well formed and names its own plugin's `ui://`. */
+/** The MCP App on a tool-result message, if it is well formed: a plugin's own `ui://<plugin>/…`, or a
+ * connector's `ui://…` (the kernel only draws the one its tool declares, and only reads that one). */
 export function appCardOf(v: unknown): AppCard | null {
   const c = v as Partial<AppCard> | null | undefined;
   if (!c || typeof c !== 'object') return null;
-  const { plugin, tool, uri, result } = c;
-  if (typeof plugin !== 'string' || typeof tool !== 'string' || typeof uri !== 'string' || !uri.startsWith(`ui://${plugin}/`)) return null;
+  const { plugin, server, tool, uri, result } = c;
+  if (typeof tool !== 'string' || typeof uri !== 'string' || uri.length > 512) return null;
+  const name = typeof plugin === 'string' ? plugin : server;
+  if (typeof name !== 'string' || (plugin !== undefined) === (server !== undefined)) return null;
+  if (typeof plugin === 'string' ? !uri.startsWith(`ui://${plugin}/`) : !uri.startsWith('ui://') || !/^[A-Za-z0-9_-]{1,40}$/.test(name)) return null;
   if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
   const args = c.arguments && typeof c.arguments === 'object' && !Array.isArray(c.arguments) ? c.arguments : {};
-  return { plugin, tool, uri, arguments: args, result: result as ToolResult };
+  return { ...(typeof plugin === 'string' ? { plugin } : { server: name }), tool, uri, arguments: args, result: result as ToolResult };
 }
 
 /** Tokens of one model call (cache reads and writes included). */
