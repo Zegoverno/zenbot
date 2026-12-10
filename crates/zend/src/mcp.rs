@@ -87,11 +87,13 @@ use crate::tools;
 
 mod auth;
 mod connectors;
+mod discovery;
 mod ext_auth;
 mod login;
 mod runtime;
 
 pub(crate) use connectors::{api_add, api_call, api_detail, api_list, api_remove, api_resource, api_set_tool};
+pub(crate) use discovery::api_discover;
 pub(crate) use login::{finish as login_finish, start as login_start};
 
 #[derive(Clone, Debug, PartialEq)]

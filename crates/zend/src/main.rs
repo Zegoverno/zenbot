@@ -325,6 +325,7 @@ async fn serve() -> Result<()> {
         .route("/mcp", get(mcp_status))
         .route("/mcp/login", axum::routing::post(mcp_login))
         .route("/mcp/login/{flow}", axum::routing::post(mcp_login_finish))
+        .route("/mcp/discover", axum::routing::post(mcp::api_discover))
         .route("/mcp/servers", get(mcp::api_list).post(mcp::api_add))
         .route("/mcp/servers/{name}", get(mcp::api_detail).delete(mcp::api_remove))
         .route("/mcp/servers/{name}/tools/{tool}", axum::routing::put(mcp::api_set_tool))

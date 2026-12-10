@@ -14,8 +14,8 @@ describe('kernel proxy', () => {
   });
 
   it('reaches the connectors\' routes and nothing around them', () => {
-    for (const [m, route] of [['GET','mcp/servers'],['POST','mcp/servers'],['GET','mcp/servers/weather'],['DELETE','mcp/servers/weather'],['PUT','mcp/servers/weather/tools/get%20forecast'],['GET','mcp/servers/weather/resource'],['POST','mcp/servers/weather/call']]) expect(allowed(m, route), `${m} ${route}`).toBe(true);
-    for (const [m, route] of [['PUT','mcp/servers'],['PATCH','mcp/servers/weather'],['GET','mcp/servers/../token'],['GET','mcp/servers/a/b/resource'],['PUT','mcp/servers/weather/tools/a/b'],['PUT','mcp/servers/weather/tools/..'],['DELETE','mcp/servers'],['POST','mcp/servers/weather/resource']]) expect(allowed(m, route), `${m} ${route}`).toBe(false);
+    for (const [m, route] of [['GET','mcp/servers'],['POST','mcp/servers'],['POST','mcp/discover'],['GET','mcp/servers/weather'],['DELETE','mcp/servers/weather'],['PUT','mcp/servers/weather/tools/get%20forecast'],['GET','mcp/servers/weather/resource'],['POST','mcp/servers/weather/call']]) expect(allowed(m, route), `${m} ${route}`).toBe(true);
+    for (const [m, route] of [['GET','mcp/discover'],['PUT','mcp/servers'],['PATCH','mcp/servers/weather'],['GET','mcp/servers/../token'],['GET','mcp/servers/a/b/resource'],['PUT','mcp/servers/weather/tools/a/b'],['PUT','mcp/servers/weather/tools/..'],['DELETE','mcp/servers'],['POST','mcp/servers/weather/resource']]) expect(allowed(m, route), `${m} ${route}`).toBe(false);
   });
 
   it('lets through only what the terminal app uses', () => {

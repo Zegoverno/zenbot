@@ -71,6 +71,7 @@ const ROUTES: [string, RegExp][] = [
   // Connectors (ADR 0004): remote MCP servers, their tool switches, and their apps' resources and calls.
   ['GET', /^mcp\/servers$/],
   ['POST', /^mcp\/servers$/],
+  ['POST', /^mcp\/discover$/],
   ['GET', new RegExp(`^mcp/servers/${SERVER}$`)],
   ['DELETE', new RegExp(`^mcp/servers/${SERVER}$`)],
   ['PUT', new RegExp(`^mcp/servers/${SERVER}/tools/${TOOL}$`)],
