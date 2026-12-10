@@ -1,5 +1,5 @@
 // Line icons, 24×24, stroked with currentColor: every icon name the shell, the ring, the command
-// list and plugin commands (`icon` in zen/commands) can use. An unknown name is the plugin icon.
+// list and plugin commands (`icon` in zen/commands) can use (a plugin view's `icon` too). An unknown name is the plugin icon.
 
 export const ICONS: Record<string, string> = {
 
@@ -61,6 +61,7 @@ export const ICONS: Record<string, string> = {
     list: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
     up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
     down: '<path d="M12 5v14M6 13l6 6 6-6"/>',
+    kettlebell: '<path d="M7.6 11.6L6.6 7.4A2.3 2.3 0 0 1 8.8 4.5h6.4a2.3 2.3 0 0 1 2.2 2.9l-1 4.2"/><path d="M9.6 9.3l-.4-1.8h5.6l-.4 1.8"/><path d="M7.5 20.5a6 6 0 1 1 9 0z"/>',
     hand: '<path d="M5 13V8a1.5 1.5 0 0 1 3 0v3M8 11V6a1.5 1.5 0 0 1 3 0v5M11 11V5.5a1.5 1.5 0 0 1 3 0V11M14 11V8a1.5 1.5 0 0 1 3 0v6a6 6 0 0 1-6 6h-1a5 5 0 0 1-4-2l-2-3a1.5 1.5 0 0 1 2.4-1.8L8 14"/>',
 };
 

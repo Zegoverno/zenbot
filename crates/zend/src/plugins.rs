@@ -214,8 +214,12 @@ pub fn validate(v: &Value) -> Result<Manifest, String> {
                 }
             };
             let key = match slot.as_str() {
+                // A tab; `icon` names one of the web app's icons (an unknown one shows the plugin icon).
                 "views" => {
                     id(x, "id").and(text(x, "title", 80, true)).and_then(|_| ui()).map_err(at)?;
+                    if !x["icon"].is_null() {
+                        id(x, "icon").map_err(at)?;
+                    }
                     x["id"].clone()
                 }
                 "openers" => {
@@ -1605,6 +1609,8 @@ mod tests {
             ("contributes.commands.0.choices", json!(["a"]), "object"),
             ("contributes.commands.0.choices", json!([{ "value": "a", "description": "d" }, { "value": "a", "description": "e" }]), "twice"),
             ("contributes.views.0.id", json!("Main"), "id"),
+            ("contributes.views.0.icon", json!("Kettle bell"), "icon"),
+            ("contributes.views.0.icon", json!(7), "icon"),
             ("kernel", json!(["files:read", "shell"]), "permission `shell`"),
             ("kernel", json!(["files:write:../x"]), "permission"),
             ("kernel", json!(["files:write:/etc"]), "permission"),
@@ -1620,6 +1626,7 @@ mod tests {
         twice["contributes"]["views"] = json!([{ "id": "a", "title": "A", "ui": "ui://hello/a" }, { "id": "a", "title": "B", "ui": "ui://hello/b" }]);
         assert!(validate(&twice).unwrap_err().contains("twice"));
         assert!(validate(&with("kernel", json!(["files:write:Reading/notes", "network"]))).is_ok());
+        assert!(validate(&with("contributes.views.0.icon", json!("kettlebell"))).is_ok());
     }
 
     #[test]

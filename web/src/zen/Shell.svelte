@@ -36,7 +36,7 @@
   import Palette from './Palette.svelte';
   import KeyHelp from './KeyHelp.svelte';
   import Icon from './Icon.svelte';
-  import { ICONS } from './icons.ts';
+  import { ICONS, hasIcon } from './icons.ts';
   import { commands as registerCommands, ui, install, setPanes, focusPane, focused, toggleFocus, toggleSide, filesPanel, cursorRow, moveCursor, pressCursor, findCursor, GOTO, type PanelKind } from './keys.svelte.ts';
   import { watchVersion } from './version.ts';
   import { app, start, pickTab, openTab, openSession, closeChat, showFile, split as isSplit, tabOn, notice, setAgent, closeBrowserOnPhone } from './app.svelte.ts';
@@ -107,7 +107,7 @@
   const tabs = $derived([
     { key: 'home', label: 'Home', icon: 'home' },
     ...TABS.map((t) => ({ ...t, icon: t.key })),
-    ...pluginViews().map((v) => ({ key: v.key, label: v.title, icon: 'plugin' })),
+    ...pluginViews().map((v) => ({ key: v.key, label: v.title, icon: hasIcon(v.icon) ? v.icon : 'plugin' })),
     ...(app.session ? [{ key: 'browser', label: 'Browser', icon: 'browser' }] : []),
     ...(app.screen === 'chat' && !app.narrow && panel.current ? [{ key: 'panel', label: panel.current.title, icon: 'plugin' }] : []),
   ]);
