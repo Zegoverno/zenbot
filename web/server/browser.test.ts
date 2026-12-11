@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { changeLists, keyParams, mouseParams, readLists, resolveUrl } from './browser.ts';
+import { changeLists, downloadedFile, keyParams, mouseParams, readLists, resolveUrl, shownPath, uploadPaths } from './browser.ts';
 import { acceptKey, frame, parse } from './websocket.ts';
 
 describe('the address bar', () => {
@@ -81,5 +81,46 @@ describe('the socket', () => {
     expect([mid[1], mid.readUInt16BE(2), mid.length]).toEqual([126, 300, 304]);
     const big = frame(2, Buffer.alloc(70000));
     expect([big[1], Number(big.readBigUInt64BE(2)), big.length]).toEqual([127, 70000, 70010]);
+  });
+});
+
+describe('downloads', () => {
+  it('names a file only inside the downloads folder', () => {
+    expect(downloadedFile('/h/Downloads/a (1).pdf', '/h/Downloads')).toBe('/h/Downloads/a (1).pdf');
+    for (const bad of ['/h/Downloads', '/h/Downloads/', '/h/Downloads/../.ssh/k', '/h/Downloads2/a', '/etc/passwd', 'a.pdf', 5, null, '/h/Downloads/a\0'])
+      expect(downloadedFile(bad, '/h/Downloads')).toBeNull();
+  });
+  it('shows a home path with ~', () => {
+    expect(shownPath('/h/Downloads/a.pdf', '/h')).toBe('~/Downloads/a.pdf');
+    expect(shownPath('/mnt/x/a.pdf', '/h')).toBe('/mnt/x/a.pdf');
+  });
+});
+
+describe('files for a page\'s file input', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'zen-upload-'));
+  const inbox = path.join(root, 'inbox');
+  mkdirSync(path.join(inbox, '2026-12-11'), { recursive: true });
+  const a = path.join(inbox, '2026-12-11', 'a.txt'), b = path.join(inbox, '2026-12-11', 'b.txt');
+  writeFileSync(a, 'a');
+  writeFileSync(b, 'b');
+  writeFileSync(path.join(root, 'secret'), 's');
+  symlinkSync(path.join(root, 'secret'), path.join(inbox, 'link'));
+  symlinkSync(root, path.join(inbox, 'dirlink'));
+  symlinkSync(a, path.join(inbox, 'inside-link'));
+  it('takes regular files inside the inbox', async () => {
+    expect(await uploadPaths([a], inbox)).toEqual([a]);
+    expect(await uploadPaths([a, b], inbox)).toEqual([a, b]);
+    expect(await uploadPaths([path.join(inbox, 'inside-link')], inbox)).toEqual([a]);
+  });
+  it('refuses anything else', async () => {
+    for (const bad of [[path.join(root, 'secret')], [path.join(inbox, 'link')], [path.join(inbox, 'dirlink', 'secret')],
+      [path.join(inbox, '2026-12-11', '..', '..', 'secret')], [path.join(inbox, '2026-12-11')], [inbox], [path.join(inbox, 'nope')],
+      ['a.txt'], [5], [a, 5], [], 'x', null, { 0: a }, [a + '\0']])
+      expect(await uploadPaths(bad, inbox)).toBeNull();
+  });
+  it('bounds the count', async () => {
+    expect(await uploadPaths([a, b], inbox, 1)).toBeNull();
+    expect(await uploadPaths(Array(21).fill(a), inbox)).toBeNull();
+    expect(await uploadPaths([a], path.join(root, 'missing'))).toBeNull();
   });
 });
