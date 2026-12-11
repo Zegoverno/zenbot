@@ -17,21 +17,34 @@
 //   `javascript:` or other schemes). Every field from the page is checked and bounded.
 // - The agent drives the same browser through Playwright's MCP on the DevTools port (README.md), so
 //   it sees what the owner sees. The port is loopback only and never passed through the gateway.
+// - Downloads: Chromium saves into `~/Downloads` (browser-launch.ts sets the folder, and never
+//   overwrites). The Hub asks the browser for `Browser.downloadWillBegin` / `downloadProgress` and tells
+//   every panel `{type:'download', guid, name, state, received, total, path?, shown?}` (progress about
+//   4 a second, the end always); `path` only when the file is inside the downloads folder.
+// - Uploads: a page's `<input type=file>` click would hang headless, so each page session turns on
+//   `Page.setInterceptFileChooserDialog`. The chooser (session, input node, single or multiple) is
+//   remembered as pending and the panels hear `{type:'filechooser', mode}`; the owner's panel picks
+//   files, saves them in `~/inbox` with POST /api/upload (uploads.ts) and answers `{type:'files', paths}`.
+//   Only a pending chooser of the shown page takes them, and each path must be a regular file inside
+//   the real inbox (`uploadPaths`: symlinks followed, no escapes), then `DOM.setFileInputFiles` fills the
+//   input. Cancel, use, navigation or another page clear the chooser (`mode: null` to the panels).
 // - Lists: `lists.json` in `DIR` (`~/.zenbot/browser`, not the vault): favorites and to-read, each
 //   `{url, title, added}`, changed by small JSON routes (writes need `X-Zen-Web: 1`, main.ts).
 //
 // Security: the socket needs the proxy's login header and the page's own `Origin` (a page on another
 // site can't open it); the DevTools port itself is never reachable from the page.
 
+import { promises as fs } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import { HttpError, locked, readText, writeAtomic } from './files.ts';
+import { HOME } from './home.ts';
 import { sameOrigin } from './zen.ts';
 import { accept, type Conn } from './websocket.ts';
 
-export { CDP_PORT, DIR } from './browser-config.ts';
-import { CDP_PORT, DIR } from './browser-config.ts';
+export { CDP_PORT, DIR, DOWNLOADS } from './browser-config.ts';
+import { CDP_PORT, DIR, DOWNLOADS } from './browser-config.ts';
 export const SOCKET = '/browser/ws';
 const SEARCH = 'https://duckduckgo.com/?q=';
 
@@ -75,6 +88,41 @@ const listUrl = (v: unknown): string | null => {
     return null;
   }
 };
+
+// ---- downloads and uploads ----
+
+/** A finished download's path when it is inside `dir` (lexically; Chromium made it), else null. */
+export function downloadedFile(file: unknown, dir = DOWNLOADS): string | null {
+  if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0')) return null;
+  const full = path.resolve(file);
+  return full.startsWith(dir + path.sep) && full.length > dir.length + 1 ? full : null;
+}
+
+/** `~/Downloads/x` for a path inside home, the full path otherwise. */
+export const shownPath = (full: string, home = HOME) => (full.startsWith(home + path.sep) ? `~/${path.relative(home, full)}` : full);
+
+export const MAX_UPLOAD_FILES = 20;
+
+/**
+ * The real paths of files the panel offers to a page's file input, or null when any is wrong:
+ * not a list of 1..`max` strings, not a regular file, or (after following symlinks) not inside the real `inbox`.
+ */
+export async function uploadPaths(raw: unknown, inbox: string, max = MAX_UPLOAD_FILES): Promise<string[] | null> {
+  if (!Array.isArray(raw) || !raw.length || raw.length > max) return null;
+  try {
+    const root = await fs.realpath(inbox);
+    const out: string[] = [];
+    for (const p of raw) {
+      if (typeof p !== 'string' || !path.isAbsolute(p) || p.includes('\0')) return null;
+      const real = await fs.realpath(p);
+      if (!real.startsWith(root + path.sep) || !(await fs.stat(real)).isFile()) return null;
+      out.push(real);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 // ---- the lists ----
 
@@ -259,6 +307,7 @@ type View = { w: number; h: number; dpr: number };
 type Client = { conn: Conn; view: View | null; inflight: Map<number, number>; sent: number; pointing?: boolean };
 type State = { url: string; title: string; loading: boolean; back: boolean; forward: boolean };
 type Page = { id: string; url: string; title: string; opener?: string };
+type Chooser = { sid: string; backendNodeId: number; mode: 'selectSingle' | 'selectMultiple' };
 
 // Pipeline small frames across the network RTT, but do not build a video queue on slow links.
 const FRAME_WINDOW = 4;
@@ -307,6 +356,10 @@ class Hub {
   private ready = false;
   private shownStatus = '';
   private port: number;
+  /** The file input the page is waiting on (see Uploads in the header). */
+  private chooser: Chooser | null = null;
+  /** Downloads in progress: the name they began with and when their progress was last sent. */
+  private downloads = new Map<string, { name: string; sent: number }>();
 
   constructor(port: number) {
     this.port = port;
@@ -334,6 +387,7 @@ class Hub {
     this.json(c, { type: 'status', state: this.session ? 'ready' : this.shownStatus === 'offline' ? 'offline' : 'connecting' });
     if (this.session) {
       this.json(c, { type: 'state', ...this.state });
+      if (this.chooser) this.json(c, { type: 'filechooser', mode: this.chooser.mode });
       if (this.last) this.push(c);
     } else void this.connect();
   }
@@ -368,11 +422,20 @@ class Hub {
       cdp.on('Target.targetCreated', (p) => this.created(p.targetInfo));
       cdp.on('Target.targetInfoChanged', (p) => this.changed(p.targetInfo));
       cdp.on('Target.targetDestroyed', (p) => this.destroyed(p.targetId));
-      cdp.on('Target.detachedFromTarget', (p) => { if (p.sessionId === this.session) { this.session = null; void this.pick(); } });
+      cdp.on('Target.detachedFromTarget', (p) => { if (p.sessionId === this.session) { this.session = null; this.clearChooser(); void this.pick(); } });
       cdp.on('Page.screencastFrame', (p, sid) => this.onFrame(p, sid));
       cdp.on('Page.frameStartedLoading', (p, sid) => { if (sid === this.session && p.frameId === this.shown) this.patch({ loading: true }); });
       cdp.on('Page.frameStoppedLoading', (p, sid) => { if (sid === this.session && p.frameId === this.shown) { this.patch({ loading: false }); this.refresh(); } });
-      cdp.on('Page.frameNavigated', (p, sid) => { if (sid === this.session && !p.frame.parentId) { this.pointEpoch++; this.refresh(); } });
+      cdp.on('Page.frameNavigated', (p, sid) => { if (sid === this.session && !p.frame.parentId) { this.pointEpoch++; this.clearChooser(); this.refresh(); } });
+      cdp.on('Page.fileChooserOpened', (p, sid) => {
+        if (sid !== this.session || !sid || !Number.isSafeInteger(p.backendNodeId) || (p.mode !== 'selectSingle' && p.mode !== 'selectMultiple')) return;
+        this.chooser = { sid, backendNodeId: p.backendNodeId, mode: p.mode };
+        this.broadcast({ type: 'filechooser', mode: p.mode });
+      });
+      cdp.on('Browser.downloadWillBegin', (p) => this.downloadBegan(p));
+      cdp.on('Browser.downloadProgress', (p) => this.downloadProgress(p));
+      // 'default' keeps Chromium's own folder and never-overwrite naming (not 'allow', which overwrites).
+      cdp.send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: true }).catch(() => {});
       cdp.on('Page.navigatedWithinDocument', (_p, sid) => { if (sid === this.session) this.refresh(); });
       let dialog: ReturnType<typeof setTimeout> | undefined;
       cdp.on('Page.javascriptDialogClosed', (_p, sid) => { if (sid === this.session) clearTimeout(dialog); });
@@ -424,6 +487,8 @@ class Hub {
     this.pages.clear();
     this.shown = null;
     this.session = null;
+    this.clearChooser();
+    this.downloads.clear();
     this.applied = '';
     this.ready = false;
     for (const c of this.clients) c.inflight.clear();
@@ -458,6 +523,7 @@ class Hub {
     if (id === this.shown) {
       this.shown = null;
       this.session = null;
+      this.clearChooser();
       void this.pick(back[0]);
     }
   }
@@ -496,6 +562,7 @@ class Hub {
     const old = this.session;
     this.shown = id;
     this.session = null;
+    this.clearChooser();
     if (old) {
       // The page that was shown (an opener kept alive) stops streaming; it stays open for the agent.
       cdp.send('Page.stopScreencast', {}, old).catch(() => {});
@@ -511,6 +578,8 @@ class Hub {
       this.applied = '';
       this.last = null;
       await cdp.send('Page.enable', {}, sessionId);
+      // Without this a file input's dialog has nobody to answer it (headless): we ask the owner's panel.
+      await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true }, sessionId).catch(() => {});
       cdp.send('Target.activateTarget', { targetId: id }).catch(() => {});
       const p = this.pages.get(id);
       this.patch({ url: p?.url ?? '', title: p?.title ?? '', loading: false });
@@ -637,6 +706,49 @@ class Hub {
     if (c.inflight.delete(n)) this.push(c); // resume at the newest frame, never replay a backlog
   }
 
+  // -- downloads and uploads --
+
+  private downloadBegan(p: any) {
+    if (typeof p?.guid !== 'string' || this.downloads.size >= 100) return;
+    const name = path.basename(String(p.suggestedFilename ?? '')).slice(0, 200) || 'download';
+    this.downloads.set(p.guid, { name, sent: 0 });
+    this.broadcast({ type: 'download', guid: p.guid, name, state: 'inProgress', received: 0, total: 0 });
+  }
+
+  private downloadProgress(p: any) {
+    const d = typeof p?.guid === 'string' ? this.downloads.get(p.guid) : undefined;
+    if (!d) return;
+    const state = p.state === 'completed' || p.state === 'canceled' ? p.state : 'inProgress';
+    const now = Date.now();
+    if (state === 'inProgress' && now - d.sent < 250) return;
+    d.sent = now;
+    const m: Record<string, unknown> = { type: 'download', guid: p.guid, name: d.name, state, received: num(p.receivedBytes, 0, Number.MAX_SAFE_INTEGER), total: num(p.totalBytes, 0, Number.MAX_SAFE_INTEGER) };
+    if (state !== 'inProgress') this.downloads.delete(p.guid);
+    const file = state === 'completed' ? downloadedFile(p.filePath) : null;
+    if (file) {
+      m.name = path.basename(file).slice(0, 200); // `report (1).pdf` when `report.pdf` was there
+      m.path = file;
+      m.shown = shownPath(file);
+    }
+    this.broadcast(m);
+  }
+
+  private clearChooser() {
+    if (!this.chooser) return;
+    this.chooser = null;
+    this.broadcast({ type: 'filechooser', mode: null });
+  }
+
+  /** The panel's answer to a pending chooser: the saved files, checked, then put in the page's input. */
+  private async files(raw: unknown) {
+    const cdp = this.cdp, ch = this.chooser;
+    if (!cdp || !ch || ch.sid !== this.session) return;
+    const files = await uploadPaths(raw, path.join(HOME, 'inbox'), ch.mode === 'selectSingle' ? 1 : MAX_UPLOAD_FILES);
+    if (!files || this.chooser !== ch || ch.sid !== this.session) return;
+    this.clearChooser();
+    await cdp.send('DOM.setFileInputFiles', { files, backendNodeId: ch.backendNodeId }, ch.sid).catch(() => {});
+  }
+
   // -- messages from a panel --
 
   private message(c: Client, m: Record<string, any>) {
@@ -658,6 +770,10 @@ class Hub {
         return void this.point(c, m);
       case 'nav':
         return void this.navigate(m);
+      case 'files':
+        return void this.files(m.paths);
+      case 'filecancel':
+        return this.clearChooser();
     }
     if (!cdp || !sid) return;
     const run = (method: string, params: object) => cdp.send(method, params, sid).catch(() => {});

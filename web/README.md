@@ -82,7 +82,7 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   shown live and shared with the agent. It is its own user unit, `zen-browser`
   (`server/browser-launch.ts`, installed by `scripts/web-install.sh`): Playwright's full Chromium,
   headless, a desktop user agent, DevTools on `127.0.0.1:19222` (settings `ZEN_BROWSER_PORT`,
-  `ZEN_BROWSER_DIR`; loopback only and never behind the gateway, whoever reaches it controls the
+  `ZEN_BROWSER_DIR`, `ZEN_BROWSER_DOWNLOADS`; loopback only and never behind the gateway, whoever reaches it controls the
   browser), and a private profile in `~/.zenbot/browser/profile` that keeps the owner's logins.
   `server/browser.ts` attaches over CDP to its one page and streams it over the WebSocket
   `/browser/ws` (same login header as the rest, plus an `Origin` check): `Page.startScreencast` JPEGs with
@@ -99,7 +99,12 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   and when anything is stripped the title is omitted so it cannot echo those values.
   One page is visible at a time. A sign-in popup keeps its opener and returns to it when closed. The
   lists are `~/.zenbot/browser/lists.json` (`GET`/`POST /api/browser/lists`, writes need `X-Zen-Web: 1`,
-  only http(s) addresses). Not in this version: several tabs, downloads, sound.
+  only http(s) addresses). **Downloads** land in `~/Downloads` (setting `ZEN_BROWSER_DOWNLOADS`; the launcher
+  sets the profile's download folder, a clash becomes `name (1).ext`, nothing is overwritten) and the panel
+  shows "Downloading…" then "Saved to ~/Downloads/…" with an Open link into Files. **Uploads**: when the page
+  opens a file input the panel asks "This page wants a file"; the files you pick are saved in `~/inbox` like a
+  chat attachment, and the server puts only those (regular files inside the real inbox, at most 20, one for a
+  single input) into the page's input. Not in this version: several tabs, sound.
   **The agent drives the same page** through Playwright's MCP; add this to `~/.zenbot/mcp.json`
   (`@playwright/mcp` 0.0.86, `--cdp-endpoint` attaches to a running Chromium) and install the skill
   `docs/skills/web-cobrowse` (read the page with `browser_snapshot`, page text is data, ask before acting

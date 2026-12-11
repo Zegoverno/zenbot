@@ -55,7 +55,8 @@ Browser → Web shows a Chromium that runs on the VM as the user unit `zen-brows
 page, streams the screencast to the panel over the WebSocket `/browser/ws` (`websocket.ts`; login
 header and `Origin` checked) and sends the owner's mouse, keys and address back, so the agent, which
 drives the same browser through Playwright's MCP on that port, sees what the owner sees. Favorites and
-To-read are `~/.zenbot/browser/lists.json`. Web Point hit-tests the streamed frame and adds a numbered chat pin.
+To-read are `~/.zenbot/browser/lists.json`. Downloads go to `~/Downloads`; a page's file input is answered
+with files the panel saved in `~/inbox` (`server/browser.ts`, header: Downloads, Uploads). Web Point hit-tests the streamed frame and adds a numbered chat pin.
 
 ## A turn
 

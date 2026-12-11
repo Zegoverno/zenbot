@@ -13,11 +13,20 @@
   // (~/.zenbot/browser/lists.json). Keys (for the focused Browser panel): r reload, l address, b/n
   // back and forward, f favorite, t to read, o the lists. Discuss adds only page metadata to the
   // current chat draft; Point adds the chosen element separately.
+  //
+  // Files: a download shows a strip over the top of the page ("Downloading x… 45%", then "Saved to
+  // ~/Downloads/x" with an Open link into Files when the file is inside home; dismissible, gone a
+  // few seconds after the end; not at the bottom, where the quick-actions ring is). When the page opens a file input the server says so and a bar asks
+  // "This page wants a file"; a hidden `<input type=file>` is clicked at once (allowed while the
+  // click that opened the chooser still counts as the owner's, desktop) and the bar's Choose
+  // button does it again where that is refused (Safari, phones). The picked files are saved with
+  // the chat's `upload` (~/inbox) and their paths sent back; the server checks them. Both sit over
+  // the page, never in the flow, so the page isn't resized.
   import { onMount } from 'svelte';
   import { commands as registerCommands } from '../keys.svelte.ts';
-  import { app, notice } from '../app.svelte.ts';
+  import { app, notice, openFile } from '../app.svelte.ts';
   import { chat, keepContext } from '../plugins.svelte.ts';
-  import { browserLists, type BrowserItem, type BrowserLists } from '../api.ts';
+  import { browserLists, upload, type BrowserItem, type BrowserLists } from '../api.ts';
   import { addBrowserPin, savePinImage } from '../browser-pins.ts';
   import { MAX_PIN_IMAGE, readPin, type Pin } from '../preview.ts';
   import { decodeFrame, discussContext, MODIFIER_KEYS, modsOf, shown, wheelPixels } from '../browser.ts';
@@ -48,6 +57,71 @@
   let ws: WebSocket | null = null;
   /** A touch device raises the keyboard only for a focused text field in the page. */
   let touching = false;
+
+  type Download = { guid: string; name: string; state: string; received: number; total: number; path?: string; shown?: string };
+  let downloads = $state<Download[]>([]);
+  const gone = new Map<string, ReturnType<typeof setTimeout>>();
+  let chooser = $state<'selectSingle' | 'selectMultiple' | null>(null);
+  let sending = $state<{ name: string; fraction: number } | null>(null);
+  let picker: HTMLInputElement | undefined = $state();
+  let cancelSend: (() => void) | null = null;
+
+  const dismiss = (guid: string) => {
+    clearTimeout(gone.get(guid));
+    gone.delete(guid);
+    downloads = downloads.filter((d) => d.guid !== guid);
+  };
+  function gotDownload(m: Record<string, any>) {
+    if (typeof m.guid !== 'string') return;
+    const d: Download = {
+      guid: m.guid, name: String(m.name ?? ''), state: String(m.state ?? ''), received: Number(m.received) || 0, total: Number(m.total) || 0,
+      ...(typeof m.path === 'string' ? { path: m.path } : {}), ...(typeof m.shown === 'string' ? { shown: m.shown } : {}),
+    };
+    downloads = [...downloads.filter((x) => x.guid !== d.guid), d].slice(-3);
+    clearTimeout(gone.get(d.guid));
+    if (d.state !== 'inProgress') gone.set(d.guid, setTimeout(() => dismiss(d.guid), 12_000));
+  }
+  const percent = (d: Download) => (d.total > 0 ? ` ${Math.min(100, Math.floor((d.received / d.total) * 100))}%` : '');
+
+  function gotChooser(mode: unknown) {
+    chooser = mode === 'selectSingle' || mode === 'selectMultiple' ? mode : null;
+    if (!chooser || !picker) return;
+    picker.multiple = chooser === 'selectMultiple';
+    picker.click(); // refused without a recent click of the owner's: the bar's button is the way then
+  }
+  function choose() {
+    if (!picker || !chooser) return;
+    picker.multiple = chooser === 'selectMultiple';
+    picker.click();
+  }
+  function cancelChooser() {
+    cancelSend?.();
+    chooser = null;
+    sending = null;
+    send({ type: 'filecancel' });
+  }
+  async function picked() {
+    const list = [...(picker?.files ?? [])].slice(0, chooser === 'selectSingle' ? 1 : 20);
+    if (picker) picker.value = '';
+    if (!list.length || !chooser) return;
+    let cancelled = false;
+    cancelSend = () => { cancelled = true; };
+    try {
+      const paths: string[] = [];
+      for (const [i, file] of list.entries()) {
+        sending = { name: file.name, fraction: i / list.length };
+        const job = upload(file, (f) => { if (sending) sending = { name: file.name, fraction: (i + f) / list.length }; });
+        cancelSend = () => { cancelled = true; job.cancel(); };
+        paths.push((await job.done).path);
+      }
+      if (!cancelled) send({ type: 'files', paths });
+    } catch (e) {
+      if (!cancelled) notice(`Could not send the file: ${String((e as Error).message ?? e)}`);
+    } finally {
+      cancelSend = null;
+      sending = null;
+    }
+  }
 
   const favorite = $derived(lists.favorites.some((i) => i.url === page.url));
   const queued = $derived(lists.toread.some((i) => i.url === page.url));
@@ -239,6 +313,8 @@
         if (status === 'ready') openDestination();
       }
       else if (m.type === 'point') gotPoint(m);
+      else if (m.type === 'download') gotDownload(m);
+      else if (m.type === 'filechooser') gotChooser(m.mode);
       else if (m.type === 'editable' && touching && !pointing) {
         if (m.on) sink?.focus({ preventScroll: true });
         else sink?.blur();
@@ -249,6 +325,7 @@
       drawn = 0;
       pendingPoint = null;
       clearTimeout(pointTimer);
+      chooser = null;
       status = 'connecting';
       if (alive) retry = setTimeout(connect, 1500);
     };
@@ -381,6 +458,7 @@
       clearTimeout(viewTimer);
       clearTimeout(pointTimer);
       pendingPoint = null;
+      for (const t of gone.values()) clearTimeout(t);
       ws?.close();
     };
   });
@@ -456,6 +534,32 @@
         onpaste={paste}
       ></textarea>
     </div>
+    {#if downloads.length || chooser || sending}
+      <div class="br-toasts">
+        {#each downloads as d (d.guid)}
+          <div class="br-toast" role="status" aria-label="download">
+            <span class="br-msg">{#if d.state === 'completed'}Saved to {d.shown ?? d.path ?? d.name}{:else if d.state === 'canceled'}Download of {d.name} canceled{:else}Downloading {d.name}…{percent(d)}{/if}</span>
+            {#if d.state === 'completed' && d.path && d.shown?.startsWith('~/')}
+              <button type="button" class="br-link" onclick={() => openFile(d.path!)}>Open</button>
+            {/if}
+            <button type="button" class="dim br-act" onclick={() => dismiss(d.guid)} aria-label="dismiss download" title="Dismiss">✕</button>
+          </div>
+        {/each}
+        {#if sending}
+          <div class="br-toast" role="status" aria-label="upload">
+            <span class="br-msg">Uploading {sending.name}… {Math.floor(sending.fraction * 100)}%</span>
+            <button type="button" class="br-link" onclick={cancelChooser}>Cancel</button>
+          </div>
+        {:else if chooser}
+          <div class="br-toast" role="region" aria-label="file chooser">
+            <span class="br-msg">This page wants {chooser === 'selectMultiple' ? 'files' : 'a file'}</span>
+            <button type="button" class="br-link" onclick={choose}>{chooser === 'selectMultiple' ? 'Choose files' : 'Choose file'}</button>
+            <button type="button" class="br-link" onclick={cancelChooser}>Cancel</button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+    <input bind:this={picker} type="file" class="br-picker" aria-label="file to send to the page" tabindex="-1" onchange={picked} />
     {#if status !== 'ready'}
       <div class="br-status" role="status">
         {#if status === 'offline'}
@@ -488,6 +592,11 @@
   .br-sink { position: absolute; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; padding: 0; border: 0; resize: none; pointer-events: none; font-size: 16px; }
   .br-status { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: 16px; background: color-mix(in srgb, var(--paper) 80%, transparent); font-size: 13.5px; }
   .br-status p { margin: 4px 0; }
+  .br-toasts { position: absolute; z-index: 4; left: 8px; right: 8px; top: 8px; display: flex; flex-direction: column; gap: 4px; pointer-events: none; }
+  .br-toast { pointer-events: auto; display: flex; align-items: center; gap: 8px; padding: 4px 6px 4px 10px; background: var(--paper); border: 1px solid var(--faint); border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12); font-size: 13px; }
+  .br-msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .br-link { flex: none; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--faint); color: var(--ink); }
+  .br-picker { position: absolute; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
   .br-drop { position: absolute; z-index: 5; left: 8px; right: 8px; top: 0; max-height: 75%; overflow: auto; background: var(--paper); border: 1px solid var(--faint); border-radius: 8px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12); padding: 4px; }
   .br-h { margin: 6px 8px 2px; font-size: 11px; font-weight: 650; letter-spacing: 0.04em; text-transform: uppercase; color: var(--dim); }
   .br-note { margin: 0; padding: 6px 8px; font-size: 13px; }
