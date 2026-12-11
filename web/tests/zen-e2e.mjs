@@ -578,7 +578,7 @@ kernel.listen(KERNEL, '127.0.0.1');
 const BR_CDP = Number(process.env.ZEN_E2E_BROWSER_PORT ?? 4430);
 const BR_PAGE = BR_CDP + 1;
 const vmBrowser = spawn(process.execPath, ['server/browser-launch.ts'], {
-  env: { ...process.env, ZEN_BROWSER_PORT: String(BR_CDP), ZEN_BROWSER_DIR: path.join(HOME, '.zenbot/browser'), ZEN_WEB_CHROMIUM: chromium.executablePath(), ...(process.getuid?.() === 0 ? { ZEN_BROWSER_NO_SANDBOX: '1' } : {}) },
+  env: { ...process.env, ZEN_BROWSER_PORT: String(BR_CDP), ZEN_BROWSER_DIR: path.join(HOME, '.zenbot/browser'), ZEN_BROWSER_DOWNLOADS: path.join(HOME, 'Downloads'), ZEN_WEB_CHROMIUM: chromium.executablePath(), ...(process.getuid?.() === 0 ? { ZEN_BROWSER_NO_SANDBOX: '1' } : {}) },
   stdio: 'ignore',
 });
 process.on('exit', () => vmBrowser.kill());
@@ -589,19 +589,24 @@ const TEST_PAGE = `<!doctype html><title>zen test page</title><body style="margi
 <a href="/second" style="position:absolute;left:20px;top:220px;font-size:20px">second page</a>
 <a href="/popup" target="_blank" style="position:absolute;left:20px;top:260px;font-size:20px">popup</a>
 <button id="signin" style="position:absolute;left:20px;top:300px;width:200px;height:40px" onclick="window.open('/auth', 'auth', 'width=400,height=300')">sign in</button>
-<script>addEventListener('message', (e) => fetch('/report?msg=' + encodeURIComponent(e.data)));
+<a href="/dl" style="position:absolute;left:20px;top:350px;font-size:20px">download report</a>
+<button id="upbtn" style="position:absolute;left:20px;top:400px;width:200px;height:40px" onclick="document.getElementById('up').click()">upload</button>
+<input id="up" type="file" style="display:none">
+<script>document.getElementById('up').onchange = async (e) => { const f = e.target.files[0]; fetch('/report?file=' + encodeURIComponent(f.name) + '&filetext=' + encodeURIComponent(await f.text())); };
+addEventListener('message', (e) => fetch('/report?msg=' + encodeURIComponent(e.data)));
 document.getElementById('in').oninput = (e) => fetch('/report?typed=' + encodeURIComponent(e.target.value));
 addEventListener('touchstart', () => fetch('/report?touch=native'), {passive:true});
 addEventListener('scroll', () => fetch('/report?scroll=' + Math.round(scrollY)));</script>`;
 const testPage = createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
   if (u.pathname === '/report') { for (const [k, v] of u.searchParams) reported[k] = v; return res.end('ok'); }
+  if (u.pathname === '/dl') { res.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename="report.txt"' }); return res.end('quarterly numbers'); }
   res.writeHead(200, { 'content-type': 'text/html' });
   res.end(u.pathname === '/second' ? '<!doctype html><title>second</title><h1>second page</h1>' : u.pathname === '/auth' ? '<!doctype html><title>auth</title><script>opener.postMessage("signed-in", "*"); setTimeout(() => close(), 150)</script>' : u.pathname === '/popup' ? '<!doctype html><title>popup page</title><h1>popup</h1>' : TEST_PAGE);
 }).listen(BR_PAGE, '127.0.0.1');
 
 const server = spawn(process.execPath, ['server/main.ts', '--dev'], {
-  env: { ...process.env, ZEN_WEB_HOME: HOME, ZEN_WEB_ROOT: VAULT, ZEN_WEB_PORT: String(PORT), ZEN_WEB_AUTH: 'off', ZEN_WEB_PREVIEW_SYSTEM: '1', ZEN_BROWSER_PORT: String(BR_CDP), ZEN_URL: `http://127.0.0.1:${KERNEL}`, ZEN_TOKEN_FILE: path.join(HOME, '.zenbot/token'), ZEN_HOME: path.join(HOME, '.zenbot'), ZEN_BIN },
+  env: { ...process.env, ZEN_WEB_HOME: HOME, ZEN_WEB_ROOT: VAULT, ZEN_WEB_PORT: String(PORT), ZEN_WEB_AUTH: 'off', ZEN_WEB_PREVIEW_SYSTEM: '1', ZEN_BROWSER_PORT: String(BR_CDP), ZEN_BROWSER_DOWNLOADS: path.join(HOME, 'Downloads'), ZEN_URL: `http://127.0.0.1:${KERNEL}`, ZEN_TOKEN_FILE: path.join(HOME, '.zenbot/token'), ZEN_HOME: path.join(HOME, '.zenbot'), ZEN_BIN },
   stdio: ['ignore', 'pipe', 'inherit'],
 });
 await new Promise((ok, fail) => {
@@ -2026,6 +2031,49 @@ try {
     await untilAsync(async () => (await addr.inputValue()) === `${pageUrl}second`, 'forward goes on');
     await back.click();
     await untilAsync(async () => (await addr.inputValue()) === pageUrl, 'and back again');
+    // Downloads: an attachment link saves into the configured folder, never over a file that is there.
+    const downloads = path.join(HOME, 'Downloads');
+    assert.ok(existsSync(downloads), 'the launcher made the downloads folder');
+    writeFileSync(path.join(downloads, 'report.txt'), 'old report');
+    await page.mouse.click(...(await at(50, 362)));
+    const saved = page.getByRole('status', { name: 'download' });
+    await saved.getByText('Saved to ~/Downloads/report (1).txt').waitFor();
+    assert.equal(readFileSync(path.join(downloads, 'report (1).txt'), 'utf8'), 'quarterly numbers', 'the download is in the folder');
+    assert.equal(readFileSync(path.join(downloads, 'report.txt'), 'utf8'), 'old report', 'an existing file is kept');
+    assert.equal(await addr.inputValue(), pageUrl, 'the page stays where it was');
+    if (shots) await page.screenshot({ path: `${shotDir}/browser-download-1300.png` });
+    await saved.getByRole('button', { name: 'dismiss download' }).click();
+    await saved.waitFor({ state: 'detached' });
+    // Open shows the saved file in Files.
+    await page.mouse.click(...(await at(50, 362)));
+    await saved.getByText('Saved to ~/Downloads/report (2).txt').waitFor();
+    await saved.getByRole('button', { name: 'Open', exact: true }).click();
+    await page.getByText('quarterly numbers').first().waitFor();
+    await openTab();
+    await addr.waitFor();
+    // Uploads: a page's file input asks the panel; the file is saved in ~/inbox and put in the input.
+    const chooser = page.getByRole('region', { name: 'file chooser' });
+    const picker = page.getByLabel('file to send to the page', { exact: true });
+    await page.mouse.click(...(await at(50, 420)));
+    await chooser.getByText('This page wants a file').waitFor();
+    assert.equal(await picker.evaluate((el) => el.multiple), false, 'a single input takes one file');
+    // The server only takes files from the inbox.
+    await page.evaluate(() => new Promise((ok) => {
+      const ws = new WebSocket(`ws://${location.host}/browser/ws`);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'files', paths: ['/etc/passwd'] })); setTimeout(() => { ws.close(); ok(); }, 400); };
+    }));
+    assert.equal(reported.file, undefined, 'a path outside the inbox is refused');
+    await chooser.waitFor();
+    await picker.setInputFiles({ name: 'up.txt', mimeType: 'text/plain', buffer: Buffer.from('from the owner') });
+    await untilAsync(async () => reported.file === 'up.txt' && reported.filetext === 'from the owner', `the page's input received the file (got ${reported.file})`);
+    await chooser.waitFor({ state: 'detached' });
+    const day = new Date().toISOString().slice(0, 10);
+    assert.equal(readFileSync(path.join(HOME, 'inbox', day, 'up.txt'), 'utf8'), 'from the owner', 'the file was saved in ~/inbox');
+    // Cancel closes the bar; the chooser is not left for a later answer.
+    await page.mouse.click(...(await at(50, 420)));
+    await chooser.waitFor();
+    await chooser.getByRole('button', { name: 'Cancel' }).click();
+    await chooser.waitFor({ state: 'detached' });
     // Favorites and To read: add, persist to lists.json, show in the lists, remove.
     const star = page.getByRole('button', { name: 'favorite', exact: true });
     const read = page.getByRole('button', { name: /To read$/ });
