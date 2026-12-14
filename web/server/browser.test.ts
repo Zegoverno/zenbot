@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import os from 'node:os';
+import { promises as fsp } from 'node:fs';
 import path from 'node:path';
-import { changeLists, downloadedFile, keyParams, mouseParams, readLists, resolveUrl, shownPath, uploadPaths } from './browser.ts';
+import { changeLists, placeDownload, keyParams, mouseParams, readLists, resolveUrl, shownPath, uploadPaths } from './browser.ts';
 import { acceptKey, frame, parse } from './websocket.ts';
 
 describe('the address bar', () => {
@@ -85,10 +87,18 @@ describe('the socket', () => {
 });
 
 describe('downloads', () => {
-  it('names a file only inside the downloads folder', () => {
-    expect(downloadedFile('/h/Downloads/a (1).pdf', '/h/Downloads')).toBe('/h/Downloads/a (1).pdf');
-    for (const bad of ['/h/Downloads', '/h/Downloads/', '/h/Downloads/../.ssh/k', '/h/Downloads2/a', '/etc/passwd', 'a.pdf', 5, null, '/h/Downloads/a\0'])
-      expect(downloadedFile(bad, '/h/Downloads')).toBeNull();
+  it('moves a staged download in, never overwriting', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'zen-dl-'));
+    const dir = path.join(root, 'Downloads');
+    const stage = async (g: string, body: string) => { await fsp.writeFile(path.join(root, g), body); return path.join(root, g); };
+    expect(await placeDownload(await stage('g1', 'one'), 'report.pdf', dir)).toBe(path.join(dir, 'report.pdf'));
+    expect(await placeDownload(await stage('g2', 'two'), 'report.pdf', dir)).toBe(path.join(dir, 'report (1).pdf'));
+    expect(await fsp.readFile(path.join(dir, 'report.pdf'), 'utf8')).toBe('one');
+    expect(await fsp.readFile(path.join(dir, 'report (1).pdf'), 'utf8')).toBe('two');
+    await expect(fsp.access(path.join(root, 'g2'))).rejects.toThrow();
+    expect(path.dirname(await placeDownload(await stage('g3', 'x'), '../../.ssh/authorized_keys', dir))).toBe(dir);
+    expect(await placeDownload(await stage('g4', 'x'), '', dir)).toBe(path.join(dir, 'download'));
+    await fsp.rm(root, { recursive: true });
   });
   it('shows a home path with ~', () => {
     expect(shownPath('/h/Downloads/a.pdf', '/h')).toBe('~/Downloads/a.pdf');

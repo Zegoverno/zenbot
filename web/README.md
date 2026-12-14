@@ -99,8 +99,9 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   and when anything is stripped the title is omitted so it cannot echo those values.
   One page is visible at a time. A sign-in popup keeps its opener and returns to it when closed. The
   lists are `~/.zenbot/browser/lists.json` (`GET`/`POST /api/browser/lists`, writes need `X-Zen-Web: 1`,
-  only http(s) addresses). **Downloads** land in `~/Downloads` (setting `ZEN_BROWSER_DOWNLOADS`; the launcher
-  sets the profile's download folder, a clash becomes `name (1).ext`, nothing is overwritten) and the panel
+  only http(s) addresses). **Downloads** land in `~/Downloads` (setting `ZEN_BROWSER_DOWNLOADS`; while the panel is open,
+  Chromium writes into a private staging folder and the server moves each finished file in, a clash
+  becoming `name (1).ext`, nothing overwritten) and the panel
   shows "Downloading…" then "Saved to ~/Downloads/…" with an Open link into Files. **Uploads**: when the page
   opens a file input the panel asks "This page wants a file"; the files you pick are saved in `~/inbox` like a
   chat attachment, and the server puts only those (regular files inside the real inbox, at most 20, one for a
