@@ -17,10 +17,14 @@
 //   `javascript:` or other schemes). Every field from the page is checked and bounded.
 // - The agent drives the same browser through Playwright's MCP on the DevTools port (README.md), so
 //   it sees what the owner sees. The port is loopback only and never passed through the gateway.
-// - Downloads: Chromium saves into `~/Downloads` (browser-launch.ts sets the folder, and never
-//   overwrites). The Hub asks the browser for `Browser.downloadWillBegin` / `downloadProgress` and tells
-//   every panel `{type:'download', guid, name, state, received, total, path?, shown?}` (progress about
-//   4 a second, the end always); `path` only when the file is inside the downloads folder.
+// - Downloads land in `~/Downloads`. While a panel is connected the Hub sets
+//   `Browser.setDownloadBehavior {allowAndName}`: Chromium writes each download as `<guid>` into a private
+//   staging folder (`DIR/downloads`), and on completion the Hub moves it to `~/Downloads` under its
+//   cleaned name, `name (1).ext` on a clash, never overwriting (`placeDownload`). Chromium's own path
+//   (`behavior: default`) can't be trusted: a signed-in profile syncs "Ask where to save each file",
+//   which a headless browser can't show, so every download was canceled. Every panel hears
+//   `{type:'download', guid, name, state, received, total, path?, shown?}` (progress about 4 a second,
+//   the end always).
 // - Uploads: a page's `<input type=file>` click would hang headless, so each page session turns on
 //   `Page.setInterceptFileChooserDialog`. The chooser (session, input node, single or multiple) is
 //   remembered as pending and the panels hear `{type:'filechooser', mode}`; the owner's panel picks
@@ -34,12 +38,13 @@
 // Security: the socket needs the proxy's login header and the page's own `Origin` (a page on another
 // site can't open it); the DevTools port itself is never reachable from the page.
 
-import { promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import { HttpError, locked, readText, writeAtomic } from './files.ts';
 import { HOME } from './home.ts';
+import { cleanName } from './uploads.ts';
 import { sameOrigin } from './zen.ts';
 import { accept, type Conn } from './websocket.ts';
 
@@ -91,11 +96,38 @@ const listUrl = (v: unknown): string | null => {
 
 // ---- downloads and uploads ----
 
-/** A finished download's path when it is inside `dir` (lexically; Chromium made it), else null. */
-export function downloadedFile(file: unknown, dir = DOWNLOADS): string | null {
-  if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0')) return null;
-  const full = path.resolve(file);
-  return full.startsWith(dir + path.sep) && full.length > dir.length + 1 ? full : null;
+/** Where Chromium writes downloads (named by guid) before they are moved into `DOWNLOADS`; private. */
+export const STAGING = path.join(DIR, 'downloads');
+
+/**
+ * Moves a finished download from staging into `dir` as `name` (cleaned like an upload), or `name (1).ext`,
+ * `name (2).ext`… when taken: a hard link never replaces a file, then the staged one is removed
+ * (a copy when the two folders are on different disks). Returns the final path.
+ */
+export async function placeDownload(staged: string, rawName: unknown, dir = DOWNLOADS): Promise<string> {
+  const name = cleanName(rawName) ?? 'download';
+  const ext = path.extname(name);
+  const stem = name.slice(0, name.length - ext.length) || 'download';
+  await fs.mkdir(dir, { recursive: true });
+  for (let i = 0; i < 1000; i++) {
+    const full = path.join(dir, i ? `${stem} (${i})${ext}` : name);
+    try {
+      await fs.link(staged, full);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') continue;
+      if (code !== 'EXDEV' && code !== 'EPERM') throw e;
+      try {
+        await fs.copyFile(staged, full, fsConstants.COPYFILE_EXCL);
+      } catch (e2) {
+        if ((e2 as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw e2;
+      }
+    }
+    await fs.rm(staged, { force: true });
+    return full;
+  }
+  throw new Error('too many downloads with that name');
 }
 
 /** `~/Downloads/x` for a path inside home, the full path otherwise. */
@@ -435,7 +467,9 @@ class Hub {
       cdp.on('Browser.downloadWillBegin', (p) => this.downloadBegan(p));
       cdp.on('Browser.downloadProgress', (p) => this.downloadProgress(p));
       // 'default' keeps Chromium's own folder and never-overwrite naming (not 'allow', which overwrites).
-      cdp.send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: true }).catch(() => {});
+      void fs.mkdir(STAGING, { recursive: true, mode: 0o700 })
+        .then(() => cdp.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: STAGING, eventsEnabled: true }))
+        .catch(() => {});
       cdp.on('Page.navigatedWithinDocument', (_p, sid) => { if (sid === this.session) this.refresh(); });
       let dialog: ReturnType<typeof setTimeout> | undefined;
       cdp.on('Page.javascriptDialogClosed', (_p, sid) => { if (sid === this.session) clearTimeout(dialog); });
@@ -724,12 +758,18 @@ class Hub {
     d.sent = now;
     const m: Record<string, unknown> = { type: 'download', guid: p.guid, name: d.name, state, received: num(p.receivedBytes, 0, Number.MAX_SAFE_INTEGER), total: num(p.totalBytes, 0, Number.MAX_SAFE_INTEGER) };
     if (state !== 'inProgress') this.downloads.delete(p.guid);
-    const file = state === 'completed' ? downloadedFile(p.filePath) : null;
-    if (file) {
+    if (state === 'inProgress') return this.broadcast(m);
+    const staged = /^[\w-]{1,100}$/.test(p.guid) ? path.join(STAGING, p.guid) : null;
+    if (!staged) return this.broadcast(m);
+    if (state === 'canceled') {
+      void fs.rm(staged, { force: true }).catch(() => {});
+      return this.broadcast(m);
+    }
+    void placeDownload(staged, d.name).then((file) => {
       m.name = path.basename(file).slice(0, 200); // `report (1).pdf` when `report.pdf` was there
       m.path = file;
       m.shown = shownPath(file);
-    }
+    }, () => { m.state = 'canceled'; }).then(() => this.broadcast(m));
     this.broadcast(m);
   }
 
