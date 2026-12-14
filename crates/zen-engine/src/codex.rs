@@ -47,6 +47,13 @@ const DISABLED: &[&str] = &[
     // off), and incremental tool declarations on Bedrock and GCP Responses (zen keeps every tool
     // in a fixed prefix), so they stay off.
     "code_mode_host_grpc", "code_mode_host_output_truncation", "incremental_tools_legacy", "incremental_tools_legacy_gcp",
+    // 0.174.0–0.177.4: retained command sessions published in the model-visible world state (the
+    // shell is off), goal and async-messaging tools loaded on demand through tool search (zen
+    // keeps every tool in a fixed prefix), spawn-model choices put in context or behind a
+    // `list_agent_models` tool (subagents are off), local stdio MCP connections discovered and
+    // shared across chats (zen runs MCP itself) and the GCP and gateway sign-in wizards.
+    "command_sessions_world_state", "defer_goal_tools", "defer_async_user_messaging", "model_catalog_in_context",
+    "model_catalog_lookup", "mcp_connection_sharing", "gcp_setup_wizard", "gateway_setup_wizard",
 ];
 
 /// Features on by default that were reviewed and give the model nothing to act with (transport,
@@ -68,6 +75,14 @@ const REVIEWED: &[&str] = &[
     // 0.171.0: the TUI workspace (side conversations, document and image previews in Codex's own
     // terminal UI); zen drives Codex through the app server, never the TUI.
     "tui_workspace",
+    // 0.174.0–0.177.4: reasoning summaries delivered in sequence at a cutoff (pacing); daemon
+    // updates, set only from system requirements (user config can't turn it off) and used by the
+    // TUI and daemon, not the app server zen drives; the spawn-model listing left out of context
+    // (subagents are off); lazy startup and fixed launch directories for stdio MCP servers (zen
+    // gives Codex none); skill descriptions left out of the catalog (skills are off); and pets,
+    // a TUI decoration.
+    "concurrent_reasoning_summaries", "daemon_updates", "hide_model_catalog_in_context", "mcp_lazy_stdio_startup",
+    "mcp_shared_repl_cwd", "omit_skill_descriptions", "pets", "pets_creation",
 ];
 
 /// Codex's settings for every zen thread: the features in `DISABLED` off, no web search, no MCP
