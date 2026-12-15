@@ -589,6 +589,7 @@ const TEST_PAGE = `<!doctype html><title>zen test page</title><body style="margi
 <a href="/second" style="position:absolute;left:20px;top:220px;font-size:20px">second page</a>
 <a href="/popup" target="_blank" style="position:absolute;left:20px;top:260px;font-size:20px">popup</a>
 <button id="signin" style="position:absolute;left:20px;top:300px;width:200px;height:40px" onclick="window.open('/auth', 'auth', 'width=400,height=300')">sign in</button>
+<button id="hashpop" style="position:absolute;left:260px;top:300px;width:160px;height:40px" onclick="window.open('/popup#zen-agent')">hash popup</button>
 <a href="/dl" style="position:absolute;left:20px;top:350px;font-size:20px">download report</a>
 <button id="upbtn" style="position:absolute;left:20px;top:400px;width:200px;height:40px" onclick="document.getElementById('up').click()">upload</button>
 <input id="up" type="file" style="display:none">
@@ -2255,7 +2256,7 @@ try {
       await new Promise((r) => setTimeout(r, 11_500));
       const made = await (await fetch(`http://127.0.0.1:${BR_CDP}/json/new?${encodeURIComponent('about:blank#zen-agent')}`, { method: 'PUT' })).json();
       // Registered the documented way: read the list if there is one, append, temp file, rename.
-      writeFileSync(`${idsFile}.tmp`, JSON.stringify([...saved(), 'stale-target-id', made.id]) + '\n');
+      writeFileSync(`${idsFile}.tmp`, JSON.stringify([...saved(), 'DEADBEEF'.repeat(4), made.id]) + '\n');
       execFileSync('mv', [`${idsFile}.tmp`, idsFile]);
       const agentBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${BR_CDP}`);
       try {
@@ -2277,13 +2278,87 @@ try {
         const mine = open.find((t) => t.id === made.id);
         assert.ok(mine, 'the agent page is still open');
         assert.equal(mine.url, `${pageUrl}second`, 'and still where the agent left it');
-        await untilAsync(async () => !saved().includes('stale-target-id'), 'an id that is no longer a page is pruned at connect');
+        await untilAsync(async () => !saved().includes('DEADBEEF'.repeat(4)), 'an id that is no longer a page is pruned at connect');
         assert.ok(saved().includes(made.id), "the agent's id is kept in the file");
         assert.equal(await agent.title(), 'second', 'the agent page is still usable');
         // Closing it while connected drops its id from the file.
         await agent.close();
         await untilAsync(async () => !saved().includes(made.id), 'a closed agent page leaves the file');
         assert.equal(await addr.inputValue(), pageUrl, 'the view is untouched');
+      } finally {
+        await agentBrowser.close();
+      }
+    }
+    // A page is the agent's only by the exact marker URL, a saved id, or an agent page as its opener. The owner's
+    // page, or a site's popup, that merely has the fragment #zen-agent is theirs, also after the panel reconnects.
+    {
+      const listed = async () => (await (await fetch(`http://127.0.0.1:${BR_CDP}/json/list`)).json()).filter((t) => t.type === 'page');
+      const idsFile = path.join(HOME, '.zenbot/browser/agent-pages.json');
+      const saved = () => (existsSync(idsFile) ? JSON.parse(readFileSync(idsFile, 'utf8')) : []);
+      const settle = () => new Promise((r) => setTimeout(r, 800));
+      const reconnect = async () => {
+        await page.goto('about:blank'); // the panel closes; the Hub lets go of the browser after 10 s
+        await new Promise((r) => setTimeout(r, 11_500));
+        await page.goto(`${base}/?s=s1`);
+        await openTab();
+        await addr.waitFor();
+        await untilAsync(async () => (await frames()) >= 1, 'the panel streams');
+        await untilAsync(async () => (await addr.inputValue()) !== '', 'the panel reports a page');
+        await settle();
+      };
+      // (a) The owner's shown page at a site URL with the fragment, then a reconnect: still shown, open, not registered.
+      const hashUrl = `${pageUrl}second#zen-agent`;
+      await addr.fill(hashUrl);
+      await addr.press('Enter');
+      await untilAsync(async () => (await addr.inputValue()) === hashUrl, 'the owner opens a page with the #zen-agent fragment');
+      await settle();
+      assert.equal((await listed()).length, 1, 'one page is open');
+      await reconnect();
+      assert.equal(await addr.inputValue(), hashUrl, "after the reconnect the panel still shows the owner's page");
+      const ownerHash = await listed();
+      assert.equal(ownerHash.length, 1, 'and nothing else was opened or closed');
+      assert.equal(ownerHash[0].url, hashUrl, 'the page is where the owner left it');
+      assert.ok(!saved().includes(ownerHash[0].id), "a fragment does not register the page as the agent's");
+      await addr.fill(pageUrl);
+      await addr.press('Enter');
+      await untilAsync(async () => (await pixel(70, 70)) === 'red', 'the owner is back on the test page');
+      // (b) A site's popup at a #zen-agent URL (its opener is the owner's page) is shown like any popup.
+      await page.mouse.click(...(await at(340, 320)));
+      await untilAsync(async () => (await addr.inputValue()) === `${pageUrl}popup#zen-agent`, 'a site popup with the fragment takes the view');
+      const sitePopup = (await listed()).find((t) => t.url === `${pageUrl}popup#zen-agent`);
+      assert.ok(sitePopup, 'the popup is open');
+      assert.ok(!saved().includes(sitePopup.id), "the popup is not registered as the agent's");
+      await fetch(`http://127.0.0.1:${BR_CDP}/json/close/${sitePopup.id}`);
+      await untilAsync(async () => (await listed()).length === 1 && (await addr.inputValue()) === pageUrl, 'closing it returns the view to the opener');
+      // (c) A popup opened from the agent's page is the agent's too: it neither takes the view nor closes the owner's page.
+      const owner = (await listed())[0];
+      const agentBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${BR_CDP}`);
+      try {
+        const context = agentBrowser.contexts()[0];
+        const cdp = await context.browser().newBrowserCDPSession();
+        const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank#zen-agent', background: true });
+        let agent;
+        await untilAsync(async () => (agent = context.pages().find((p) => p.url().endsWith('#zen-agent'))) !== undefined, 'Playwright lists the agent page');
+        await agent.goto(pageUrl);
+        await agent.click('a[href="/popup"]'); // target=_blank from the agent's page
+        await untilAsync(async () => (await listed()).length === 3, "the agent's popup opens");
+        await settle();
+        const open = await listed();
+        const popup = open.find((t) => t.url === `${pageUrl}popup`);
+        assert.ok(popup, 'the popup is the one the agent opened');
+        assert.ok(open.some((t) => t.id === owner.id), "the owner's page is still open");
+        assert.ok(open.some((t) => t.id === targetId), "the agent's page is still open");
+        assert.equal(await addr.inputValue(), pageUrl, 'the popup did not take the view');
+        assert.equal(await pixel(70, 70), 'red', "the stream is still the owner's page");
+        await untilAsync(async () => saved().includes(popup.id), "the agent's popup is registered");
+        // Closing the popup, then the agent page, leaves the view alone and the file clean.
+        await fetch(`http://127.0.0.1:${BR_CDP}/json/close/${popup.id}`);
+        await untilAsync(async () => (await listed()).length === 2 && !saved().includes(popup.id), 'the popup closes and leaves the file');
+        await agent.close();
+        await untilAsync(async () => (await listed()).length === 1, 'the agent page closed');
+        await settle();
+        assert.equal(await addr.inputValue(), pageUrl, 'the view is untouched');
+        assert.ok((await listed()).some((t) => t.id === owner.id), "the owner's page is still open");
       } finally {
         await agentBrowser.close();
       }

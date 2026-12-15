@@ -12,20 +12,23 @@
 //   takes the view and the other pages are closed; with none left, a blank one opens. A popup that
 //   can reach its opener (`window.open`: the sign-in windows of Google, GitHub…, which post back to
 //   `window.opener`) keeps the opener open, only not shown; when the popup closes the view returns to it.
-// - Agent pages: a page created with the URL `about:blank#zen-agent` (any URL whose fragment is `zen-agent`,
-//   `isAgentUrl`, and no opener) is the agent's own, hidden one, for long or bulk automation that shares the
+// - Agent pages: a page created with exactly the URL `about:blank#zen-agent` (`isAgentUrl`: the whole URL, never
+//   a fragment on some site, which a site or the owner could make) and no opener is the agent's own, hidden one, for long or bulk automation that shares the
 //   profile and logins. The Hub never shows, closes or counts it (not in `pick`, `show` or `openers`) and keeps
 //   ignoring it after it navigates away, until it is destroyed. Chromium reports the marker URL in
 //   `Target.targetCreated` and `getTargets` (the title fills in later), so it is seen at creation; a page that
-//   changes to the marker before it was ever shown is moved to the agent set. The ids are kept in
+//   changes to the marker before it was ever shown (and opened no page) is moved to the agent set. A popup
+//   opened from an agent page (`openerId` is an agent id: a sign-in, `target=_blank`) is an agent page too, so it
+//   never takes the view or closes the owner's page; it is registered like the others. The ids are kept in
 //   `DIR/agent-pages.json` so a reconnect (the page has navigated, no marker left) still knows them. The Hub is
 //   connected only while a panel is open (it lets go 10 s after the last), so a page the agent makes and
 //   navigates while nobody is looking can't be marked by the Hub: **the agent registers its own page**, adding the
 //   `targetId` that `/json/new` (or `Target.createTarget`) returns to that file right after creating it, and
 //   connect() restores it. Every Hub write merges with what is on disk (`changeAgentIds`: read-modify-write
 //   under a lock, atomic rename), so an id the agent added is never lost; ids are dropped only when the page is
-//   destroyed while connected, or at connect for ids that are no longer targets. A never-shown page whose
-//   current URL has the `zen-agent` fragment at connect is treated as an agent page too. The agent makes one with `curl -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent'`
+//   destroyed while connected, or at connect for ids that are no longer targets. Only registered ids and the exact
+//   marker (or a popup of an agent page) are hidden at connect: a page that merely has the fragment `#zen-agent`
+//   is the owner's. The agent makes one with `curl -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent'`
 //   and takes it with `browser_tabs` select, or inside `browser_run_code_unsafe` with a CDP
 //   `Target.createTarget {url: 'about:blank#zen-agent', background: true}` (README.md, skill web/cobrowse).
 // - Input: mouse, wheel, keys (`keyParams`), pasted or typed text (`Input.insertText`), and the
@@ -178,37 +181,40 @@ export async function attachPaths(raw: unknown, max = MAX_ATTACH_FILES): Promise
 
 // ---- the agent's hidden pages ----
 
-/** The marker: a page opened at `about:blank#zen-agent` is the agent's own, never shown. */
-export const isAgentUrl = (url: unknown): boolean => {
-  if (typeof url !== 'string') return false;
-  try {
-    return new URL(url).hash === '#zen-agent';
-  } catch {
-    return false;
-  }
-};
+/** The marker: a page opened at exactly `about:blank#zen-agent` is the agent's own, never shown. No other URL counts. */
+export const isAgentUrl = (url: unknown): boolean => url === 'about:blank#zen-agent';
 
-/** A page the agent made: the marker URL and no opener (a site's `window.open` can't hide a popup this way). */
-const isAgentTarget = (t: any) => isAgentUrl(t?.url) && typeof t?.openerId !== 'string';
+/**
+ * A page of the agent's: the marker URL with no opener (a site's `window.open` can't hide a popup this way), or a
+ * popup whose opener is one of `agents` (a sign-in or `target=_blank` from an agent page must not take the view).
+ */
+const isAgentTarget = (t: any, agents: { has(id: string): boolean }) =>
+  typeof t?.openerId === 'string' ? agents.has(t.openerId) : isAgentUrl(t?.url);
 
 const agentFile = (dir: string) => path.join(dir, 'agent-pages.json');
+/** A target id is hex (32 chars today); anything else in the file is ignored. */
+const AGENT_ID = /^[A-F0-9]{16,64}$/i;
+const MAX_AGENT_IDS = 200;
+const MAX_AGENT_FILE = 64 * 1024; // 200 ids are about 8 KB; a bigger file is not ours
 
 /** The agent page ids last saved; a missing or broken file reads as none. */
 export async function readAgentIds(dir = DIR): Promise<string[]> {
   try {
+    if ((await fs.stat(agentFile(dir))).size > MAX_AGENT_FILE) return [];
     const v = JSON.parse((await readText(agentFile(dir))) ?? '[]');
-    return Array.isArray(v) ? v.filter((i): i is string => typeof i === 'string').slice(0, 200) : [];
+    return Array.isArray(v) ? v.filter((i): i is string => typeof i === 'string' && AGENT_ID.test(i)).slice(-MAX_AGENT_IDS) : [];
   } catch {
     return [];
   }
 }
 
-/** The ids after a change: what is on disk, plus `add`, minus `drop`, in order, without repeats, the newest 200. Pure. */
+/** The ids after a change: what is on disk, plus `add`, minus `drop`, in order, without repeats, the newest 200 (ids that aren't target ids are ignored). Pure. */
 export function mergeAgentIds(onDisk: Iterable<string>, add: Iterable<string> = [], drop: Iterable<string> = []): string[] {
-  const out = new Set(onDisk);
-  for (const id of add) out.add(id);
+  const out = new Set<string>();
+  for (const id of onDisk) if (AGENT_ID.test(id)) out.add(id);
+  for (const id of add) if (AGENT_ID.test(id)) out.add(id);
   for (const id of drop) out.delete(id);
-  return [...out].slice(-200);
+  return [...out].slice(-MAX_AGENT_IDS);
 }
 
 /**
@@ -222,17 +228,26 @@ export const changeAgentIds = (change: { add?: Iterable<string>; drop?: Iterable
     return next;
   });
 
-/** Splits the browser's targets into the pages the view may show and the agent's (the marker, or an id saved before). */
+/**
+ * Splits the browser's targets into the pages the view may show and the agent's: an id saved before, the exact
+ * marker URL with no opener, or a popup (at any depth) of an agent page. Any other URL, `#zen-agent` fragments
+ * included, is the owner's.
+ */
 export function splitTargets(targetInfos: any[], known: Iterable<string> = []): { pages: any[]; agents: string[] } {
+  const agents = new Set<string>();
+  let rest = targetInfos.filter(isPage);
   const saved = new Set(known);
-  const pages: any[] = [];
-  const agents: string[] = [];
-  for (const t of targetInfos) {
-    if (!isPage(t)) continue;
-    if (saved.has(t.targetId) || isAgentTarget(t)) agents.push(t.targetId);
-    else pages.push(t);
+  // Repeated until nothing moves: a popup of a popup of an agent page is listed in any order.
+  for (let moved = true; moved; ) {
+    moved = false;
+    rest = rest.filter((t) => {
+      if (!saved.has(t.targetId) && !isAgentTarget(t, agents)) return true;
+      agents.add(t.targetId);
+      moved = true;
+      return false;
+    });
   }
-  return { pages, agents };
+  return { pages: rest, agents: [...agents] };
 }
 
 // ---- the lists ----
@@ -578,7 +593,10 @@ class Hub {
         } catch {}
       }, 1000);
       // The saved ids are read before the targets: a page the agent makes and registers after this point is
-      // not in `known`, so the prune below can't drop it.
+      // not in `known`, so the prune below can't drop it. The small race that remains: a page registered between
+      // this read and `getTargets` that has already navigated away from the marker is listed as a plain page
+      // (it shows up, and the view closes it, until the next connect); it needs the agent to register in a window
+      // of a few milliseconds and the owner to open a panel at that moment, so it is not guarded.
       const known = await readAgentIds();
       const { targetInfos } = await cdp.send('Target.getTargets');
       const split = splitTargets(targetInfos, known);
@@ -635,14 +653,15 @@ class Hub {
 
   private created(t: any) {
     if (!this.ready || !isPage(t) || this.pages.has(t.targetId) || this.agents.has(t.targetId)) return;
-    if (isAgentTarget(t)) return this.markAgent(t.targetId);
+    if (isAgentTarget(t, this.agents)) return this.markAgent(t.targetId);
     this.pages.set(t.targetId, page(t));
     void this.show(t.targetId);
   }
   private changed(t: any) {
     const p = this.pages.get(t.targetId);
     if (!p || !isPage(t)) return;
-    if (!this.seen.has(t.targetId) && isAgentTarget(t)) return this.markAgent(t.targetId); // the marker arrived after creation
+    // The marker arrived after creation, on a page nobody has seen and that opened no other page (a kept-open opener).
+    if (!this.seen.has(t.targetId) && isAgentTarget(t, this.agents) && ![...this.pages.values()].some((q) => q.opener === t.targetId)) return this.markAgent(t.targetId);
     p.url = t.url;
     p.title = t.title;
     if (t.targetId === this.shown) this.patch({ url: t.url, title: t.title });

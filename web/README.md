@@ -98,8 +98,9 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   contains only the HTTP(S) link and page title: credentials, query and fragment are stripped,
   and when anything is stripped the title is omitted so it cannot echo those values.
   One page is visible at a time. A sign-in popup keeps its opener and returns to it when closed. **The agent's hidden
-  page**: a page opened at `about:blank#zen-agent` is never shown, closed or counted by the view, even after it
-  navigates elsewhere, so the agent can run long or bulk automation (it shares the profile and logins) while the
+  page**: a page opened at exactly `about:blank#zen-agent` (no other URL counts, a `#zen-agent` fragment on a site
+  is the owner's page) is never shown, closed or counted by the view, even after it
+  navigates elsewhere, and so is any popup it opens (a sign-in, `target=_blank`), so the agent can run long or bulk automation (it shares the profile and logins) while the
   owner keeps browsing. Open it with `curl -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent'` and add the returned `id` to
   `~/.zenbot/browser/agent-pages.json` (a JSON list; the skill web/cobrowse has the one-liner that appends it and renames a temp file), then
   `browser_tabs` `list`/`select` it and drive it with the usual tools; or, where `browser_run_code_unsafe` is enabled,

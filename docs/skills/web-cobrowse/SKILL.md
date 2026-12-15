@@ -43,7 +43,7 @@ owner's tab: it would take the view and close their page. Use a hidden agent pag
 logins, never shown, closed or counted by the Browser tab, and the owner keeps using theirs.
 
 1. Open it **and register it in the same command** (`/json/new` answers with the page's `id`; the URL must be
-   exactly `about:blank#zen-agent`, and the marker hides it, also after you navigate away):
+   exactly `about:blank#zen-agent`: no other URL is a marker. The registered id hides it after you navigate away, and popups it opens are hidden too):
 
    ```
    curl -s -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent' | python3 -I -c 'import json,os,sys;p=os.path.expanduser("~/.zenbot/browser/agent-pages.json");i=sys.argv[1] if len(sys.argv)>1 else json.load(sys.stdin)["id"];os.makedirs(os.path.dirname(p),exist_ok=True);ids=json.load(open(p)) if os.path.exists(p) else [];ids.append(i);open(p+".tmp","w").write(json.dumps(ids)+"\n");os.replace(p+".tmp",p);print(i)'
