@@ -770,7 +770,6 @@ class Hub {
       m.path = file;
       m.shown = shownPath(file);
     }, () => { m.state = 'canceled'; }).then(() => this.broadcast(m));
-    this.broadcast(m);
   }
 
   private clearChooser() {
