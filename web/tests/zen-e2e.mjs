@@ -592,7 +592,10 @@ const TEST_PAGE = `<!doctype html><title>zen test page</title><body style="margi
 <a href="/dl" style="position:absolute;left:20px;top:350px;font-size:20px">download report</a>
 <button id="upbtn" style="position:absolute;left:20px;top:400px;width:200px;height:40px" onclick="document.getElementById('up').click()">upload</button>
 <input id="up" type="file" style="display:none">
+<button id="upmbtn" style="position:absolute;left:20px;top:460px;width:200px;height:40px" onclick="document.getElementById('upm').click()">upload many</button>
+<input id="upm" type="file" multiple style="display:none">
 <script>document.getElementById('up').onchange = async (e) => { const f = e.target.files[0]; fetch('/report?file=' + encodeURIComponent(f.name) + '&filetext=' + encodeURIComponent(await f.text())); };
+document.getElementById('upm').onchange = async (e) => { const fs = [...e.target.files]; fetch('/report?many=' + encodeURIComponent(fs.map((f) => f.name).join(',')) + '&manytext=' + encodeURIComponent((await Promise.all(fs.map((f) => f.text()))).join(','))); };
 addEventListener('message', (e) => fetch('/report?msg=' + encodeURIComponent(e.data)));
 document.getElementById('in').oninput = (e) => fetch('/report?typed=' + encodeURIComponent(e.target.value));
 addEventListener('touchstart', () => fetch('/report?touch=native'), {passive:true});
@@ -2051,25 +2054,78 @@ try {
     await page.getByText('quarterly numbers').first().waitFor();
     await openTab();
     await addr.waitFor();
-    // Uploads: a page's file input asks the panel; the file is saved in ~/inbox and put in the input.
-    const chooser = page.getByRole('region', { name: 'file chooser' });
-    const picker = page.getByLabel('file to send to the page', { exact: true });
+    // Files for a page's input: it opens a picker of the VM's files (the Files view's listing), never the
+    // owner's device; Attach sends the chosen paths and the server checks them again.
+    mkdirSync(path.join(HOME, 'vmpick/sub'), { recursive: true });
+    writeFileSync(path.join(HOME, 'vmpick/pick-me.txt'), 'from the vm');
+    writeFileSync(path.join(HOME, 'vmpick/second.txt'), 'second file');
+    writeFileSync(path.join(HOME, 'vmpick/sub/deep.txt'), 'deep');
+    writeFileSync(path.join(HOME, 'vmpick/.hidden-pick'), 'dot');
+    const chooser = page.getByRole('dialog', { name: 'VM file picker' });
+    const crumb = chooser.getByRole('navigation', { name: 'Folder' }).locator('.last');
+    const askWs = (paths) => page.evaluate((paths) => new Promise((ok) => {
+      const ws = new WebSocket(`ws://${location.host}/browser/ws`);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'files', paths })); setTimeout(() => { ws.close(); ok(); }, 400); };
+    }), paths);
     await page.mouse.click(...(await at(50, 420)));
     await chooser.getByText('This page wants a file').waitFor();
-    assert.equal(await picker.evaluate((el) => el.multiple), false, 'a single input takes one file');
-    // The server only takes files from the inbox.
-    await page.evaluate(() => new Promise((ok) => {
-      const ws = new WebSocket(`ws://${location.host}/browser/ws`);
-      ws.onopen = () => { ws.send(JSON.stringify({ type: 'files', paths: ['/etc/passwd'] })); setTimeout(() => { ws.close(); ok(); }, 400); };
-    }));
-    assert.equal(reported.file, undefined, 'a path outside the inbox is refused');
+    assert.equal(await crumb.innerText(), 'Downloads', 'the picker starts in ~/Downloads when it exists');
+    assert.ok(await chooser.getByRole('button', { name: 'From this device…' }).isVisible(), 'the device upload stays, as a secondary button');
+    assert.equal(await page.getByLabel('file to send to the page', { exact: true }).evaluate((el) => el.multiple), false, 'a single input takes one file');
+    // The server only takes regular files in home that the Files view may read.
+    await askWs(['/etc/passwd']);
+    await askWs([path.join(HOME, '.zenbot/token')]);
+    await askWs([path.join(HOME, 'vmpick')]);
+    await askWs([path.join(HOME, 'vmpick/pick-me.txt'), path.join(HOME, 'vmpick/second.txt')]);
+    assert.equal(reported.file, undefined, 'a path outside home, a secret, a folder, or two files for a single input is refused');
     await chooser.waitFor();
-    await picker.setInputFiles({ name: 'up.txt', mimeType: 'text/plain', buffer: Buffer.from('from the owner') });
-    await untilAsync(async () => reported.file === 'up.txt' && reported.filetext === 'from the owner', `the page's input received the file (got ${reported.file})`);
+    // Walk: quick link ~, into a folder, hidden files left out, up and back by the crumbs.
+    await chooser.getByRole('button', { name: '~ Home' }).click();
+    await crumb.getByText('~').waitFor();
+    await chooser.getByRole('button', { name: 'vmpick' }).click();
+    await untilAsync(async () => (await crumb.innerText()) === 'vmpick', 'a click on a folder enters it');
+    await chooser.getByRole('button', { name: 'pick-me.txt' }).waitFor();
+    assert.equal(await chooser.getByRole('button', { name: '.hidden-pick' }).count(), 0, 'dot files are not listed');
+    assert.deepEqual(await chooser.getByRole('listitem').evaluateAll((els) => els.map((e) => e.textContent.trim().split(/\s+/)[0])), ['sub', 'pick-me.txt', 'second.txt'], 'folders first, then files');
+    assert.ok(await chooser.getByRole('button', { name: 'Attach' }).isDisabled(), 'nothing is picked yet');
+    if (shots) await page.screenshot({ path: `${shotDir}/vm-picker-1300.png` });
+    await chooser.getByRole('button', { name: 'sub' }).click();
+    await chooser.getByRole('button', { name: 'deep.txt' }).waitFor();
+    await chooser.getByRole('button', { name: 'Up one folder' }).click();
+    await chooser.getByRole('button', { name: 'pick-me.txt' }).waitFor();
+    // Pick the file and Attach: the page's own script reads its name and content.
+    await chooser.getByRole('button', { name: 'pick-me.txt' }).click();
+    await chooser.getByRole('button', { name: 'Attach' }).click();
+    await untilAsync(async () => reported.file === 'pick-me.txt' && reported.filetext === 'from the vm', `the page's input received the VM file (got ${reported.file})`);
+    await chooser.waitFor({ state: 'detached' });
+    // The folder is remembered; Esc cancels and the chooser is not left for a later answer.
+    await page.mouse.click(...(await at(50, 420)));
+    await chooser.waitFor();
+    assert.equal(await crumb.innerText(), 'vmpick', 'the picker opens in the folder used last');
+    await page.keyboard.press('Escape');
+    await chooser.waitFor({ state: 'detached' });
+    await askWs([path.join(HOME, 'vmpick/second.txt')]);
+    assert.notEqual(reported.filetext, 'second file', 'a canceled chooser takes no later answer');
+    // Several files: checkboxes, Enter attaches.
+    await page.mouse.click(...(await at(50, 480)));
+    await chooser.getByText('This page wants files').waitFor();
+    await chooser.getByRole('checkbox', { name: 'pick-me.txt' }).check();
+    await chooser.getByRole('checkbox', { name: 'second.txt' }).check();
+    await chooser.getByText('2 selected').waitFor();
+    await page.keyboard.press('Enter');
+    await untilAsync(async () => reported.many === 'pick-me.txt,second.txt' && reported.manytext === 'from the vm,second file', `both files reached the page (got ${reported.many})`);
+    await chooser.waitFor({ state: 'detached' });
+    // "From this device…" still uploads the owner's own file to ~/inbox and sends that path.
+    await page.mouse.click(...(await at(50, 420)));
+    await chooser.waitFor();
+    delete reported.file;
+    const [deviceChooser] = await Promise.all([page.waitForEvent('filechooser'), chooser.getByRole('button', { name: 'From this device…' }).click()]);
+    await deviceChooser.setFiles({ name: 'up.txt', mimeType: 'text/plain', buffer: Buffer.from('from the owner') });
+    await untilAsync(async () => reported.file === 'up.txt' && reported.filetext === 'from the owner', `the page's input received the device file (got ${reported.file})`);
     await chooser.waitFor({ state: 'detached' });
     const day = new Date().toISOString().slice(0, 10);
-    assert.equal(readFileSync(path.join(HOME, 'inbox', day, 'up.txt'), 'utf8'), 'from the owner', 'the file was saved in ~/inbox');
-    // Cancel closes the bar; the chooser is not left for a later answer.
+    assert.equal(readFileSync(path.join(HOME, 'inbox', day, 'up.txt'), 'utf8'), 'from the owner', 'the device file was saved in ~/inbox');
+    // Cancel closes the picker.
     await page.mouse.click(...(await at(50, 420)));
     await chooser.waitFor();
     await chooser.getByRole('button', { name: 'Cancel' }).click();
@@ -2158,6 +2214,22 @@ try {
       const pb = await pcanvas.boundingBox();
       const cw = await pcanvas.evaluate((c) => [c.width, c.height, c.style.width]);
       assert.ok(pb.width <= 390 && cw[0] === 2 * Math.round(pb.width) && cw[1] > 300, `a phone-wide frame, as tall as the panel (got ${cw})`);
+      // The VM picker on a phone: inside the panel, the footer reachable; a file picked and attached.
+      delete reported.file;
+      await ph.touchscreen.tap(pb.x + 50, pb.y + 420);
+      const pchooser = ph.getByRole('dialog', { name: 'VM file picker' });
+      await pchooser.waitFor();
+      await pchooser.getByRole('button', { name: '~ Home' }).tap();
+      await pchooser.getByRole('button', { name: 'vmpick' }).tap();
+      await pchooser.getByRole('button', { name: 'pick-me.txt' }).tap();
+      const pbox = await pchooser.boundingBox();
+      const abox = await pchooser.getByRole('button', { name: 'Attach' }).boundingBox();
+      assert.ok(pbox.x >= 0 && pbox.x + pbox.width <= 390 && abox.x + abox.width <= 390 && abox.y + abox.height <= 844, `the phone picker fits the screen (${JSON.stringify([pbox, abox])})`);
+      assert.equal(await ph.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'no sideways scroll with the picker open');
+      if (shots) await ph.screenshot({ path: `${shotDir}/vm-picker-390.png` });
+      await pchooser.getByRole('button', { name: 'Attach' }).tap();
+      await untilAsync(async () => reported.file === 'pick-me.txt' && reported.filetext === 'from the vm', `the phone attaches a VM file (got ${reported.file})`);
+      await pchooser.waitFor({ state: 'detached' });
       await ph.getByRole('button', { name: 'Discuss page', exact: true }).tap();
       await ph.getByText('Page attached. Go back to the chat to write your comment.').waitFor();
       await ph.getByRole('button', { name: 'Point', exact: true }).tap();

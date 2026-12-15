@@ -25,12 +25,14 @@
 //   which a headless browser can't show, so every download was canceled. Every panel hears
 //   `{type:'download', guid, name, state, received, total, path?, shown?}` (progress about 4 a second,
 //   the end always).
-// - Uploads: a page's `<input type=file>` click would hang headless, so each page session turns on
+// - Files for a page: a page's `<input type=file>` click would hang headless, so each page session turns on
 //   `Page.setInterceptFileChooserDialog`. The chooser (session, input node, single or multiple) is
-//   remembered as pending and the panels hear `{type:'filechooser', mode}`; the owner's panel picks
-//   files, saves them in `~/inbox` with POST /api/upload (uploads.ts) and answers `{type:'files', paths}`.
-//   Only a pending chooser of the shown page takes them, and each path must be a regular file inside
-//   the real inbox (`uploadPaths`: symlinks followed, no escapes), then `DOM.setFileInputFiles` fills the
+//   remembered as pending and the panels hear `{type:'filechooser', mode}`; the owner's panel then shows a
+//   picker of this machine's files (the Files view's listing) and answers `{type:'files', paths}`; "From this
+//   device…" instead uploads the owner's own file to `~/inbox` (POST /api/upload, uploads.ts) and sends that path.
+//   Only a pending chooser of the shown page takes them, and each path must be a regular file inside the real
+//   home folder that the Files view may read (`attachPaths`: home.ts `resolve`, symlinks followed, secrets
+//   denied; at most 20, one for a single input), then `DOM.setFileInputFiles` fills the
 //   input. Cancel, use, navigation or another page clear the chooser (`mode: null` to the panels).
 // - Lists: `lists.json` in `DIR` (`~/.zenbot/browser`, not the vault): favorites and to-read, each
 //   `{url, title, added}`, changed by small JSON routes (writes need `X-Zen-Web: 1`, main.ts).
@@ -43,7 +45,7 @@ import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import { HttpError, locked, readText, writeAtomic } from './files.ts';
-import { HOME } from './home.ts';
+import { denied, HOME, resolve } from './home.ts';
 import { cleanName } from './uploads.ts';
 import { sameOrigin } from './zen.ts';
 import { accept, type Conn } from './websocket.ts';
@@ -133,21 +135,23 @@ export async function placeDownload(staged: string, rawName: unknown, dir = DOWN
 /** `~/Downloads/x` for a path inside home, the full path otherwise. */
 export const shownPath = (full: string, home = HOME) => (full.startsWith(home + path.sep) ? `~/${path.relative(home, full)}` : full);
 
-export const MAX_UPLOAD_FILES = 20;
+export const MAX_ATTACH_FILES = 20;
 
 /**
- * The real paths of files the panel offers to a page's file input, or null when any is wrong:
- * not a list of 1..`max` strings, not a regular file, or (after following symlinks) not inside the real `inbox`.
+ * The real paths of files the panel's VM picker offers to a page's file input, or null when any is wrong:
+ * not a list of 1..`max` absolute strings, or a path that is not a regular file inside the real home folder
+ * and readable by the Files view's rules (`resolve` in home.ts: symlinks followed and checked again,
+ * zen's token and database, the browser profile, ssh/gpg/cloud credentials denied).
  */
-export async function uploadPaths(raw: unknown, inbox: string, max = MAX_UPLOAD_FILES): Promise<string[] | null> {
+export async function attachPaths(raw: unknown, max = MAX_ATTACH_FILES): Promise<string[] | null> {
   if (!Array.isArray(raw) || !raw.length || raw.length > max) return null;
   try {
-    const root = await fs.realpath(inbox);
+    const root = await fs.realpath(HOME);
     const out: string[] = [];
     for (const p of raw) {
       if (typeof p !== 'string' || !path.isAbsolute(p) || p.includes('\0')) return null;
-      const real = await fs.realpath(p);
-      if (!real.startsWith(root + path.sep) || !(await fs.stat(real)).isFile()) return null;
+      const real = await resolve(p);
+      if (!real.startsWith(root + path.sep) || denied(real) || !(await fs.stat(real)).isFile()) return null;
       out.push(real);
     }
     return out;
@@ -778,11 +782,11 @@ class Hub {
     this.broadcast({ type: 'filechooser', mode: null });
   }
 
-  /** The panel's answer to a pending chooser: the saved files, checked, then put in the page's input. */
+  /** The panel's answer to a pending chooser: the VM files picked, checked, then put in the page's input. */
   private async files(raw: unknown) {
     const cdp = this.cdp, ch = this.chooser;
     if (!cdp || !ch || ch.sid !== this.session) return;
-    const files = await uploadPaths(raw, path.join(HOME, 'inbox'), ch.mode === 'selectSingle' ? 1 : MAX_UPLOAD_FILES);
+    const files = await attachPaths(raw, ch.mode === 'selectSingle' ? 1 : MAX_ATTACH_FILES);
     if (!files || this.chooser !== ch || ch.sid !== this.session) return;
     this.clearChooser();
     await cdp.send('DOM.setFileInputFiles', { files, backendNodeId: ch.backendNodeId }, ch.sid).catch(() => {});

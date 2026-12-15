@@ -16,17 +16,19 @@
   //
   // Files: a download shows a strip over the top of the page ("Downloading x… 45%", then "Saved to
   // ~/Downloads/x" with an Open link into Files when the file is inside home; dismissible, gone a
-  // few seconds after the end; not at the bottom, where the quick-actions ring is). When the page opens a file input the server says so and a bar asks
-  // "This page wants a file"; a hidden `<input type=file>` is clicked at once (allowed while the
-  // click that opened the chooser still counts as the owner's, desktop) and the bar's Choose
-  // button does it again where that is refused (Safari, phones). The picked files are saved with
-  // the chat's `upload` (~/inbox) and their paths sent back; the server checks them. Both sit over
-  // the page, never in the flow, so the page isn't resized.
+  // few seconds after the end; not at the bottom, where the quick-actions ring is). When the page opens a
+  // file input the server says so and the VM file picker (FilePicker.svelte) opens over the page: it lists
+  // this machine's folders, starting where the owner last was, and Attach sends the chosen paths back
+  // (the server checks them: regular files inside home that the Files view may read). Its "From this
+  // device…" button instead clicks a hidden `<input type=file>` (the owner's own device), saves the file
+  // with the chat's `upload` (~/inbox) and sends that path. Both sit over the page, never in the flow,
+  // so the page isn't resized.
   import { onMount } from 'svelte';
   import { commands as registerCommands } from '../keys.svelte.ts';
   import { app, notice, openFile } from '../app.svelte.ts';
   import { chat, keepContext } from '../plugins.svelte.ts';
   import { browserLists, upload, type BrowserItem, type BrowserLists } from '../api.ts';
+  import FilePicker from './FilePicker.svelte';
   import { addBrowserPin, savePinImage } from '../browser-pins.ts';
   import { MAX_PIN_IMAGE, readPin, type Pin } from '../preview.ts';
   import { decodeFrame, discussContext, MODIFIER_KEYS, modsOf, shown, wheelPixels } from '../browser.ts';
@@ -85,14 +87,16 @@
 
   function gotChooser(mode: unknown) {
     chooser = mode === 'selectSingle' || mode === 'selectMultiple' ? mode : null;
-    if (!chooser || !picker) return;
-    picker.multiple = chooser === 'selectMultiple';
-    picker.click(); // refused without a recent click of the owner's: the bar's button is the way then
   }
-  function choose() {
+  /** "From this device…": the owner's own file picker (a click of the owner's, so it is allowed). */
+  function fromDevice() {
     if (!picker || !chooser) return;
     picker.multiple = chooser === 'selectMultiple';
     picker.click();
+  }
+  function attach(paths: string[]) {
+    chooser = null;
+    send({ type: 'files', paths });
   }
   function cancelChooser() {
     cancelSend?.();
@@ -534,7 +538,7 @@
         onpaste={paste}
       ></textarea>
     </div>
-    {#if downloads.length || chooser || sending}
+    {#if downloads.length || sending}
       <div class="br-toasts">
         {#each downloads as d (d.guid)}
           <div class="br-toast" role="status" aria-label="download">
@@ -550,14 +554,11 @@
             <span class="br-msg">Uploading {sending.name}… {Math.floor(sending.fraction * 100)}%</span>
             <button type="button" class="br-link" onclick={cancelChooser}>Cancel</button>
           </div>
-        {:else if chooser}
-          <div class="br-toast" role="region" aria-label="file chooser">
-            <span class="br-msg">This page wants {chooser === 'selectMultiple' ? 'files' : 'a file'}</span>
-            <button type="button" class="br-link" onclick={choose}>{chooser === 'selectMultiple' ? 'Choose files' : 'Choose file'}</button>
-            <button type="button" class="br-link" onclick={cancelChooser}>Cancel</button>
-          </div>
         {/if}
       </div>
+    {/if}
+    {#if chooser && !sending}
+      <FilePicker mode={chooser} onattach={attach} oncancel={cancelChooser} ondevice={fromDevice} />
     {/if}
     <input bind:this={picker} type="file" class="br-picker" aria-label="file to send to the page" tabindex="-1" onchange={picked} />
     {#if status !== 'ready'}

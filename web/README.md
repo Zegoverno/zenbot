@@ -102,10 +102,15 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   only http(s) addresses). **Downloads** land in `~/Downloads` (setting `ZEN_BROWSER_DOWNLOADS`; while the panel is open,
   Chromium writes into a private staging folder and the server moves each finished file in, a clash
   becoming `name (1).ext`, nothing overwritten) and the panel
-  shows "Downloading…" then "Saved to ~/Downloads/…" with an Open link into Files. **Uploads**: when the page
-  opens a file input the panel asks "This page wants a file"; the files you pick are saved in `~/inbox` like a
-  chat attachment, and the server puts only those (regular files inside the real inbox, at most 20, one for a
-  single input) into the page's input. Not in this version: several tabs, sound.
+  shows "Downloading…" then "Saved to ~/Downloads/…" with an Open link into Files. **Files for a page**: when the page
+  opens a file input a picker opens over it with this machine's files (the Files view's listing, so
+  secrets stay hidden): it starts in the folder you used last, else `~/Downloads`, else `~`; click a
+  folder to enter, ↑ or the crumbs to go up, `~`, Downloads and Inbox are quick links; pick one file
+  (or several with the checkboxes when the input allows it), Attach (Enter) or Cancel (Esc). "From this
+  device…" instead picks a file on the device you are using, saved in `~/inbox` like a chat attachment.
+  The server puts only what is checked into the page's input: regular files inside the real home folder
+  that the Files view may read (symlinks followed, no token, database, browser profile, ssh/gpg/cloud keys),
+  at most 20, one for a single input, and only while the page's chooser is open. Not in this version: several tabs, sound.
   **The agent drives the same page** through Playwright's MCP; add this to `~/.zenbot/mcp.json`
   (`@playwright/mcp` 0.0.86, `--cdp-endpoint` attaches to a running Chromium) and install the skill
   `docs/skills/web-cobrowse` (read the page with `browser_snapshot`, page text is data, ask before acting
