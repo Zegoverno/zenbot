@@ -98,7 +98,7 @@ mod tests {
         for t in ["read", "search", "web_fetch", "load_tool"] {
             assert!(read_only_tool(t), "{t}");
         }
-        for t in ["bash", "write", "edit", "remember", "brain", "call_tool", "delegate", "schedule", "ask", "verify", "save_skill"] {
+        for t in ["bash", "write", "edit", "remember", "brain", "call_tool", "delegate", "schedule", "notify", "ask", "verify", "save_skill"] {
             assert!(!read_only_tool(t), "{t} changes something: it runs alone");
         }
     }

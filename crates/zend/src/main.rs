@@ -24,6 +24,7 @@ mod measure;
 mod media;
 mod memory;
 mod mind;
+mod notify;
 mod output;
 mod plugins;
 mod prefs;
@@ -348,6 +349,7 @@ async fn serve() -> Result<()> {
         .route("/memory/sleep", axum::routing::post(run_sleep))
         .route("/jobs", get(list_jobs).post(create_job))
         .route("/jobs/runs", get(list_job_runs))
+        .route("/notifications", get(list_notifications))
         .route("/jobs/{name}", axum::routing::patch(update_job).delete(delete_job))
         .route("/jobs/{name}/run", axum::routing::post(run_job))
         .route("/plugins", get(plugins::api_list))

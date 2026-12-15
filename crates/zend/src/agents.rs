@@ -49,7 +49,7 @@ pub const DEFAULT: &str = "zenbot";
 /// Every tool an agent's `tools` or `deny` may name (zenbot's whole list, in `agent::specs` order).
 pub const TOOLS: &[&str] = &[
     "bash", "read", "write", "edit", "history", "search", "ask", "remember", "brain", "web_search", "web_fetch", "find_skills", "load_skill",
-    "save_skill", "find_tools", "load_tool", "call_tool", "verify", "delegate", "schedule", "judge", "work",
+    "save_skill", "find_tools", "load_tool", "call_tool", "verify", "delegate", "schedule", "notify", "judge", "work",
 ];
 
 /// What `agent.toml` holds. Every key is optional.

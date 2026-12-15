@@ -7,5 +7,7 @@
   {"when": "ask", "tool": "ask", "args": {"questions": [{"question": "Which flag name?", "options": ["--json", "--format json"]}]}},
   {"when": "ask", "tool": "bash", "args": {"command": "echo after-ask"}},
   {"when": "move", "tool": "move", "args": {"from": "README", "to": "README2"}},
+  {"when": "ping me", "tool": "notify", "args": {"text": "Build done, preview at :8095, your turn."}},
+  {"when": "ping me", "tool": "notify", "args": {"text": "   "}},
   {"text": "Done."}
 ]

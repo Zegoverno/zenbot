@@ -160,7 +160,7 @@ The owner's name is E2E Owner." >"$TMP/home/.zenbot/USER.md"
   check "the skills index is in the instructions" grep -q "work/verify:" <<<"$base"
   check "memory starts empty" grep -q "(empty)" <<<"$base"
   local tools; tools=$(q "SELECT group_concat(t.value->>'name', ',') FROM turns, envelopes e, json_each(e.tools) t WHERE turns.session_id=X'${sid//-/}' AND e.hash = turns.envelope")
-  check "the system tools, in order, without the retired work tool" eq "$tools" bash,read,write,edit,history,search,ask,remember,brain,web_search,web_fetch,find_skills,load_skill,save_skill,find_tools,load_tool,call_tool,verify,delegate,schedule
+  check "the system tools, in order, without the retired work tool" eq "$tools" bash,read,write,edit,history,search,ask,remember,brain,web_search,web_fetch,find_skills,load_skill,save_skill,find_tools,load_tool,call_tool,verify,delegate,schedule,notify
 }
 
 # A home in the old flat layout moves into the scoped one (layout.rs) when the kernel starts, once:
@@ -672,6 +672,13 @@ ask_and_gone_tools() {
   r=$(zen ask --json -m faux/smoke "move it")
   check "move is gone" eq "$(echo "$r" | jq -r '.tools[0].is_error')" true
   check "README not moved" test -e "$ws/README"
+  # notify: a notice the agent chose to send, read back by the Matrix bridge's endpoint; an empty one is refused.
+  r=$(zen ask --json -m faux/smoke "ping me"); sid=$(echo "$r" | jq -r .session_id)
+  check "notify: a good notice is accepted, an empty one refused" eq "$(echo "$r" | jq -r '[.tools[].is_error] | join(",")')" false,true
+  local n; n=$(curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/notifications?after=0")
+  check "the notice is served with its text and session" bash -c 'jq -e --arg s "$2" ".items | length == 1 and .[0].text == \"Build done, preview at :8095, your turn.\" and .[0].session == \$s" <<<"$1"' _ "$n" "$sid"
+  # Only the tool call's arguments hold the text: no prompt, answer text or tool result repeats it.
+  check "and no message's text on the tape carries it" eq "$(q "SELECT count(*) FROM tape_events e, json_each(CASE json_type(e.payload,'\$.content') WHEN 'array' THEN e.payload->'content' ELSE json_array(json_object('type','text','text',e.payload->>'content')) END) c WHERE e.session_id=X'${sid//-/}' AND e.kind='message' AND c.value->>'type'='text' AND instr(c.value->>'text','your turn')>0")" 0
 }
 
 # verify: the kernel runs the commands, a fresh verifier (bash and read, no write) judges the rest;

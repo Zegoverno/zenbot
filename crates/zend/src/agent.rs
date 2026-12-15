@@ -1,6 +1,6 @@
 //! The agent's tools beyond files and the shell: `ask`,
-//! `remember`, `find_skills` / `load_skill`, `verify`, `decide` and `history`, plus the verifier
-//! session's `submit_verdict`.
+//! `remember`, `find_skills` / `load_skill`, `verify`, `notify`, `decide` and `history`, plus the
+//! verifier session's `submit_verdict`. `notify` (notify.rs) is for owner-driven sessions only.
 //!
 //! There is no workflow here: how to frame a job or check it is knowledge in skills (`work/brief`,
 //! `work/verify`) the agent loads when they help. The kernel keeps only what can't be left to the
@@ -48,11 +48,11 @@ pub fn refusal(kind: Option<&str>, name: &str) -> Option<String> {
         Some(VERIFIER) => (!matches!(name, "bash" | "read" | "submit_verdict")).then(|| format!("`{name}` isn't available to a verifier")),
         Some(crate::review::REVIEW) => (!crate::review::TOOLS.contains(&name)).then(|| format!("`{name}` isn't available to a review")),
         // A subagent (also the sleep's kernel sessions) or a scheduled job can't ask the owner,
-        // delegate or schedule.
-        Some(crate::delegate::SUBAGENT) if matches!(name, "ask" | "delegate" | "schedule") => {
+        // delegate, schedule or notify (a job's report and a subagent's parent speak for them).
+        Some(crate::delegate::SUBAGENT) if matches!(name, "ask" | "delegate" | "schedule" | "notify") => {
             Some(format!("`{name}` isn't available to a subagent: decide yourself and say what you assumed"))
         }
-        Some(crate::jobs::JOB) if matches!(name, "ask" | "delegate" | "schedule") => {
+        Some(crate::jobs::JOB) if matches!(name, "ask" | "delegate" | "schedule" | "notify") => {
             Some(format!("`{name}` isn't available in a scheduled job: no one is in the conversation; decide yourself and say what you assumed in the report"))
         }
         Some(crate::delegate::SUBAGENT | crate::jobs::JOB) => matches!(name, "submit_verdict" | "submit_review").then(|| format!("`{name}` is only for a verifier or review session")),
@@ -272,7 +272,7 @@ pub fn specs(kind: Option<&str>) -> Value {
         picked.push(crate::review::submit_spec());
         return Value::Array(picked);
     }
-    // A subagent or a scheduled job can't ask the owner, delegate or schedule.
+    // A subagent or a scheduled job can't ask the owner, delegate, schedule or notify.
     let subagent = kind == Some(crate::delegate::SUBAGENT) || kind == Some(crate::jobs::JOB);
     let mut all = builtins;
     all.push(crate::compact::tool_spec());
@@ -294,6 +294,9 @@ pub fn specs(kind: Option<&str>) -> Value {
     if !subagent {
         all.push(crate::delegate::spec());
         all.push(crate::jobs::spec());
+    }
+    if owner_driven(kind) {
+        all.push(crate::notify::spec());
     }
     if judge_on() {
         all.push(judge_spec());
@@ -399,6 +402,10 @@ If a question goes unanswered, take your recommended option and say it was an as
         "save_skill" => crate::workshop::run_tool(app, session, who, name, args).await,
         "delegate" => crate::delegate::run_tool(app, session, workspace, who, name, args).await,
         "schedule" => crate::jobs::run_tool(app, session, name, args).await,
+        "notify" => {
+            let (content, is_error) = crate::notify::run_tool(app, session, args).await;
+            out(content, is_error)
+        }
         "find_tools" | "load_tool" | "call_tool" => crate::mcp::run_tool(app, session, who, name, args).await,
         "judge" => Some(judge(app, session, args).await),
         _ => None,
@@ -700,18 +707,21 @@ mod tests {
                 assert!(refusal(kind, retired).is_some());
             }
         }
-        for t in ["bash", "read", "write", "edit", "history", "search", "ask", "remember", "brain", "web_search", "web_fetch", "find_skills", "load_skill", "save_skill", "find_tools", "load_tool", "call_tool", "verify", "delegate", "schedule"] {
+        for t in ["bash", "read", "write", "edit", "history", "search", "ask", "remember", "brain", "web_search", "web_fetch", "find_skills", "load_skill", "save_skill", "find_tools", "load_tool", "call_tool", "verify", "delegate", "schedule", "notify"] {
             assert!(all.contains(&t.to_string()), "{t} offered");
         }
         assert!(!all.contains(&"move".to_string()) && !all.contains(&"propose_brief".to_string()));
         assert_eq!(specs(None), specs(None), "the same list every turn");
         assert_eq!(specs(Some(CHANNEL)), specs(None), "a chat room's session is the owner's: all the tools");
+        for kind in [Some(crate::delegate::SUBAGENT), Some(crate::jobs::JOB), Some(VERIFIER), Some(crate::review::REVIEW)] {
+            assert!(!names(specs(kind)).contains(&"notify".to_string()), "{kind:?} can't notify");
+        }
         assert!(owner_driven(Some(CHANNEL)) && !owner_driven(Some(crate::jobs::JOB)));
         assert!(read_only(Some(VERIFIER)) && !read_only(None));
         // A kind the kernel doesn't know gets nothing.
         assert_eq!(specs(Some("mystery")), json!([]));
         assert!(refusal(Some("mystery"), "read").is_some());
-        for t in ["ask", "delegate", "schedule", "submit_verdict"] {
+        for t in ["ask", "delegate", "schedule", "notify", "submit_verdict"] {
             assert!(refusal(Some(crate::delegate::SUBAGENT), t).is_some() && refusal(Some(crate::jobs::JOB), t).is_some(), "{t}");
         }
     }

@@ -6,7 +6,8 @@ header comment is its design note: read it before changing the module.
 
 The main Matrix room uses a channel session shown under Channels on the board. The bridge
 replaces archived or missing sessions automatically; authentication and server errors do not
-create replacements.
+create replacements. It also posts job reports there and, as notices, the agent's `notify` pings
+(`zen-matrix` polls `GET /notifications`; its cursor is in `state.json`).
 
 ```
  web/ (zen web: browser)   zen (command line, scripts)   zen-matrix (Matrix rooms)
@@ -55,7 +56,7 @@ Browser → Web shows a Chromium that runs on the VM as the user unit `zen-brows
 page, streams the screencast to the panel over the WebSocket `/browser/ws` (`websocket.ts`; login
 header and `Origin` checked) and sends the owner's mouse, keys and address back, so the agent, which
 drives the same browser through Playwright's MCP on that port, sees what the owner sees. Favorites and
-To-read are `~/.zenbot/browser/lists.json`. A page the agent opens at exactly `about:blank#zen-agent` (and any popup it opens) stays hidden from the view (never shown or closed), for long automation; the agent registers its id in `~/.zenbot/browser/agent-pages.json` so a panel opened later still hides it. Downloads go to `~/Downloads`; a page's file input is answered
+To-read are `~/.zenbot/browser/lists.json`. Downloads go to `~/Downloads`; a page's file input is answered
 with files from this machine, picked in a panel over the page (`FilePicker.svelte`; the server accepts only readable
 regular files inside home, `attachPaths`; `server/browser.ts`, header: Downloads, Files for a page). Web Point hit-tests the streamed frame and adds a numbered chat pin.
 
@@ -130,10 +131,11 @@ One list per session, in a fixed order (`agent.rs::specs`):
 - Work: `ask` (questions to the owner), `verify` (`agent.rs`: the kernel runs the checks, a fresh
   verifier session judges the rest), `delegate` (`delegate.rs`: subagents in parallel, each optionally in a `role`
   (`roles.rs`, below; with neither a role nor a model, System One may pick one, `role_pick`); on the task's model, else the role's, else the other agent's, else the roles
-  file's `default_model` when served, else the parent's; zenbot may hand a task to another agent), `schedule` (`jobs/`), `judge` (System One over many items; when System
+  file's `default_model` when served, else the parent's; zenbot may hand a task to another agent), `schedule` (`jobs/`), `notify` (`notify.rs`: a short phone ping the agent chooses to send, for owner-driven
+  sessions only; a row of `notifications`, on no tape beyond the tool call; the Matrix bridge posts it to the main room as a notice), `judge` (System One over many items; when System
   One is on).
 
-Subagents and job runs get no `ask`, `delegate` or `schedule`; a verifier gets `bash`, `read` and
+Subagents and job runs get no `ask`, `delegate`, `schedule` or `notify`; a verifier gets `bash`, `read` and
 `submit_verdict`. A session's agent narrows the list further (Agents), and a subagent's role
 further still.
 
@@ -283,6 +285,7 @@ busy turns, commit) needs no token; the rest are under `/api` (`main.rs`):
 | `GET /tasks/meta` | the projects (`id`, `title`) and goals (`id`, `title`, `status`) a task can name |
 | `POST /tasks/{id}/agent` | hand open task `id` to an agent (`rev` required, `agent?` default zenbot): a new session of that agent briefed with it, linked in `task_agents`; an existing agent comes back |
 | `GET/POST /jobs`, `GET /jobs/runs`, `PATCH/DELETE /jobs/{name}`, `POST /jobs/{name}/run` | jobs |
+| `GET /notifications?after=<id>&limit=<n>` | the agent's `notify` notices after `id`, oldest first (`items`: `id`, `session`, `title`, `text`, `created_at`) and `latest`, the newest id; the Matrix bridge's poll (every 10 s) also tells the tool whether anything delivers |
 | `GET /mcp`, `POST /mcp/login`, `POST /mcp/login/{flow}`, `GET /mcp/pending`, `POST /mcp/pending/{id}` | MCP servers, sign-in, forms |
 | `POST /mcp/discover` `{ url }` | the Server Cards a domain or a server URL publishes (validated, advisory) |
 | `GET /events` | the live change stream (`live.rs`, Server-Sent Events): `{"topic", "id"?}` when something clients show changes (`board`, `agents`, `models`, `prefs`, `jobs`, `tasks`, `plugins`, `memory`, `skills`, `mcp`, `version`), coalesced per topic; from API writes (middleware), session events, agent tool calls and a 2 s scan of `~/.zenbot` file mtimes and table fingerprints; `hello` first, `resync` when a client fell behind |
@@ -334,7 +337,7 @@ Tables: `sessions`, `tape_events`, `tape_exports`, `pending_prompts`, `turns`, `
 `tool_calls`, `envelopes`, `compactions`, `session_decisions` (old `/done` verdicts, history only; `sessions.outcome` replaces them),
 `prompt_suggestions`, `memories`, `sleep_runs`, `brain_records`, `brain_aliases`, `brain_links`,
 `brain_skill_uses`, `search_docs` (+ `search_docs_fts`), `search_state`, `search_queue`,
-`searches`, `jobs`, `job_runs`, `decisions`, `s1_states`, `s1_outcomes`, `mcp_interactions`,
+`searches`, `jobs`, `job_runs`, `notifications` (the `notify` tool's notices, `notify.rs`), `decisions`, `s1_states`, `s1_outcomes`, `mcp_interactions`,
 `task_agents`, `session_reviews`, `prefs` (the owner's preferences from the web app, `prefs.rs`) (retired `work_*` and `session_scores` retained as history).
 
 ## Learning loop
