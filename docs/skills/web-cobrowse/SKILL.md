@@ -42,15 +42,27 @@ For long or bulk automation (fetching many profiles, paging through a site for a
 owner's tab: it would take the view and close their page. Use a hidden agent page: same Chromium, same
 logins, never shown, closed or counted by the Browser tab, and the owner keeps using theirs.
 
-1. Open it: `curl -s -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent'` (the URL must be
-   exactly `about:blank#zen-agent`; the `#zen-agent` marker is what hides it, and it stays hidden after you navigate away).
+1. Open it **and register it in the same command** (`/json/new` answers with the page's `id`; the URL must be
+   exactly `about:blank#zen-agent`, and the marker hides it, also after you navigate away):
+
+   ```
+   curl -s -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent' | python3 -I -c 'import json,os,sys;p=os.path.expanduser("~/.zenbot/browser/agent-pages.json");i=sys.argv[1] if len(sys.argv)>1 else json.load(sys.stdin)["id"];os.makedirs(os.path.dirname(p),exist_ok=True);ids=json.load(open(p)) if os.path.exists(p) else [];ids.append(i);open(p+".tmp","w").write(json.dumps(ids)+"\n");os.replace(p+".tmp",p);print(i)'
+   ```
+
+   The registration matters: the Browser tab's server is connected only while a panel is open, so while the
+   owner is away it can't see a page you navigate (the marker is gone by then). It restores the hidden pages from
+   `~/.zenbot/browser/agent-pages.json` (a JSON list of target ids) when a panel next connects, and never drops an
+   id you added. Without it, a page you left navigated may show up in the owner's view (and the view closes
+   other pages). The one-liner reads the list if there is one, appends the id, writes a temp file and renames it.
+   With `Target.createTarget` (rule 3) register its `targetId` the same way: the command above, with the id as an
+   argument (`... 'import ...' <targetId>`) and no `curl`.
 2. `browser_tabs` `list`, then `select` the one whose URL is `about:blank#zen-agent` (the last index), and use the
    usual tools on it. Check each snapshot's page URL and the tab list: after other tabs close, indexes shift.
    Without a `browser_tabs` select, tools act on the selected tab, which may be the owner's.
 3. Or, only if `browser_run_code_unsafe` is enabled, in one run: `const cdp = await page.context().browser().newBrowserCDPSession(); await cdp.send('Target.createTarget', { url: 'about:blank#zen-agent', background: true });` then
    `const agentPage = page.context().pages().find((p) => p.url().endsWith('#zen-agent'));` (listed at once; if
    it isn't yet, wait a moment and retry), `await agentPage.goto(...)` and work on `agentPage`.
-4. **Close it when you finish**: `agentPage.close()`, or `browser_tabs` `close` on it, or
+4. **Close it when you finish** (the server prunes its id from the file when it next connects): `agentPage.close()`, or `browser_tabs` `close` on it, or
    `curl -s http://127.0.0.1:19222/json/close/<id>`. Don't leave pages behind.
 
 It shares the owner's logins, so rule 3 (ask before changing anything on a signed-in site) applies to it

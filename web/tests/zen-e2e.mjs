@@ -2242,6 +2242,52 @@ try {
         await agentBrowser.close();
       }
     }
+    // The main real case: the agent works while no panel is open (the Hub disconnects 10 s after the last one). It
+    // creates its page, registers the id in agent-pages.json (as the skill says) and navigates away from the marker;
+    // a panel that connects later must show the owner's page, not it, and leave it open.
+    {
+      const listed = async () => (await (await fetch(`http://127.0.0.1:${BR_CDP}/json/list`)).json()).filter((t) => t.type === 'page');
+      const idsFile = path.join(HOME, '.zenbot/browser/agent-pages.json');
+      const saved = () => (existsSync(idsFile) ? JSON.parse(readFileSync(idsFile, 'utf8')) : []);
+      const owner = (await listed()).find((t) => t.url === pageUrl);
+      assert.ok(owner, "the owner's page is open");
+      await page.goto('about:blank'); // the panel closes; the Hub lets go of the browser after 10 s
+      await new Promise((r) => setTimeout(r, 11_500));
+      const made = await (await fetch(`http://127.0.0.1:${BR_CDP}/json/new?${encodeURIComponent('about:blank#zen-agent')}`, { method: 'PUT' })).json();
+      // Registered the documented way: read the list if there is one, append, temp file, rename.
+      writeFileSync(`${idsFile}.tmp`, JSON.stringify([...saved(), 'stale-target-id', made.id]) + '\n');
+      execFileSync('mv', [`${idsFile}.tmp`, idsFile]);
+      const agentBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${BR_CDP}`);
+      try {
+        const agent = agentBrowser.contexts()[0].pages().find((p) => p.url().endsWith('#zen-agent'));
+        assert.ok(agent, 'Playwright lists the agent page');
+        await agent.goto(`${pageUrl}second`);
+        assert.equal(await agent.title(), 'second', 'the agent page works with no panel');
+        assert.equal((await listed()).find((t) => t.id === made.id).url, `${pageUrl}second`, 'the marker is gone from its URL');
+        await page.goto(`${base}/?s=s1`);
+        await openTab();
+        await addr.waitFor();
+        await untilAsync(async () => (await frames()) >= 1, 'the panel streams');
+        await untilAsync(async () => (await addr.inputValue()) !== '', 'the panel reports a page');
+        await new Promise((r) => setTimeout(r, 800));
+        assert.equal(await addr.inputValue(), pageUrl, "the panel shows the owner's page, not the agent's");
+        assert.equal(await pixel(70, 70), 'red', "the stream is the owner's page");
+        const open = await listed();
+        assert.ok(open.some((t) => t.id === owner.id), "the owner's page is still open");
+        const mine = open.find((t) => t.id === made.id);
+        assert.ok(mine, 'the agent page is still open');
+        assert.equal(mine.url, `${pageUrl}second`, 'and still where the agent left it');
+        await untilAsync(async () => !saved().includes('stale-target-id'), 'an id that is no longer a page is pruned at connect');
+        assert.ok(saved().includes(made.id), "the agent's id is kept in the file");
+        assert.equal(await agent.title(), 'second', 'the agent page is still usable');
+        // Closing it while connected drops its id from the file.
+        await agent.close();
+        await untilAsync(async () => !saved().includes(made.id), 'a closed agent page leaves the file');
+        assert.equal(await addr.inputValue(), pageUrl, 'the view is untouched');
+      } finally {
+        await agentBrowser.close();
+      }
+    }
     if (shots) await page.screenshot({ path: `${shotDir}/browser-1300.png` });
 
     // A phone: the tab opens from the chat's header, a tap clicks, a drag scrolls.

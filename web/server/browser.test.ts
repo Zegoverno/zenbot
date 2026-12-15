@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import os from 'node:os';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
-import { changeLists, isAgentUrl, placeDownload, keyParams, mouseParams, readAgentIds, readLists, resolveUrl, shownPath, splitTargets, writeAgentIds } from './browser.ts';
+import { changeAgentIds, changeLists, isAgentUrl, placeDownload, keyParams, mergeAgentIds, mouseParams, readAgentIds, readLists, resolveUrl, shownPath, splitTargets } from './browser.ts';
 import { acceptKey, frame, parse } from './websocket.ts';
 
 describe('the address bar', () => {
@@ -121,11 +121,24 @@ describe("the agent's hidden pages", () => {
     expect(pages.map((p) => p.targetId)).toEqual(['a', 'd']);
     expect(agents).toEqual(['b', 'c']);
   });
-  it('keeps the ids in a small file; a missing or broken one reads as none', async () => {
+  it('merges ids: adds and drops against what is on disk, no repeats', () => {
+    expect(mergeAgentIds(['a', 'b'], ['b', 'c'], ['a'])).toEqual(['b', 'c']);
+    expect(mergeAgentIds([], [], ['x'])).toEqual([]);
+    expect(mergeAgentIds(['a', 'b'])).toEqual(['a', 'b']);
+    expect(mergeAgentIds(Array.from({ length: 250 }, (_, i) => `i${i}`)).length).toBe(200);
+    expect(mergeAgentIds(Array.from({ length: 250 }, (_, i) => `i${i}`)).at(-1)).toBe('i249');
+  });
+  it('keeps the ids in a small file, changed by read-modify-write; a missing or broken one reads as none', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'zen-agents-'));
     expect(await readAgentIds(dir)).toEqual([]);
-    await writeAgentIds(new Set(['x', 'y']), dir);
+    await changeAgentIds({ add: ['x', 'y'] }, dir);
     expect(await readAgentIds(dir)).toEqual(['x', 'y']);
+    // The agent adds its own id by hand; a later Hub write (another id, a prune) keeps it.
+    writeFileSync(path.join(dir, 'agent-pages.json'), '["x","y","mine"]\n');
+    await changeAgentIds({ add: ['z'], drop: ['y', 'unknown'] }, dir);
+    expect(await readAgentIds(dir)).toEqual(['x', 'mine', 'z']);
+    await Promise.all([changeAgentIds({ add: ['p'] }, dir), changeAgentIds({ add: ['q'] }, dir), changeAgentIds({ drop: ['x'] }, dir)]);
+    expect(await readAgentIds(dir)).toEqual(['mine', 'z', 'p', 'q']);
     writeFileSync(path.join(dir, 'agent-pages.json'), '{broken');
     expect(await readAgentIds(dir)).toEqual([]);
     await fsp.rm(dir, { recursive: true });

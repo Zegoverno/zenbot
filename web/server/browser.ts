@@ -18,11 +18,16 @@
 //   ignoring it after it navigates away, until it is destroyed. Chromium reports the marker URL in
 //   `Target.targetCreated` and `getTargets` (the title fills in later), so it is seen at creation; a page that
 //   changes to the marker before it was ever shown is moved to the agent set. The ids are kept in
-//   `DIR/agent-pages.json` so a reconnect (the page has navigated, no marker left) still knows them; ids that no
-//   longer exist are pruned at connect. The agent makes one with `curl -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent'`
+//   `DIR/agent-pages.json` so a reconnect (the page has navigated, no marker left) still knows them. The Hub is
+//   connected only while a panel is open (it lets go 10 s after the last), so a page the agent makes and
+//   navigates while nobody is looking can't be marked by the Hub: **the agent registers its own page**, adding the
+//   `targetId` that `/json/new` (or `Target.createTarget`) returns to that file right after creating it, and
+//   connect() restores it. Every Hub write merges with what is on disk (`changeAgentIds`: read-modify-write
+//   under a lock, atomic rename), so an id the agent added is never lost; ids are dropped only when the page is
+//   destroyed while connected, or at connect for ids that are no longer targets. A never-shown page whose
+//   current URL has the `zen-agent` fragment at connect is treated as an agent page too. The agent makes one with `curl -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent'`
 //   and takes it with `browser_tabs` select, or inside `browser_run_code_unsafe` with a CDP
 //   `Target.createTarget {url: 'about:blank#zen-agent', background: true}` (README.md, skill web/cobrowse).
-//   Limit: a page that navigated away while the Hub was disconnected (no panel open for 10 s) is not recognised.
 // - Input: mouse, wheel, keys (`keyParams`), pasted or typed text (`Input.insertText`), and the
 //   address bar (`resolveUrl`: a web address, localhost, or a DuckDuckGo search; never `file:`,
 //   `javascript:` or other schemes). Every field from the page is checked and bounded.
@@ -198,8 +203,24 @@ export async function readAgentIds(dir = DIR): Promise<string[]> {
   }
 }
 
-export const writeAgentIds = (ids: Iterable<string>, dir = DIR) =>
-  locked(agentFile(dir), () => writeAtomic(agentFile(dir), JSON.stringify([...ids]) + '\n'));
+/** The ids after a change: what is on disk, plus `add`, minus `drop`, in order, without repeats, the newest 200. Pure. */
+export function mergeAgentIds(onDisk: Iterable<string>, add: Iterable<string> = [], drop: Iterable<string> = []): string[] {
+  const out = new Set(onDisk);
+  for (const id of add) out.add(id);
+  for (const id of drop) out.delete(id);
+  return [...out].slice(-200);
+}
+
+/**
+ * Changes the saved ids by read-modify-write (the agent adds its own id to the same file, so the Hub never writes
+ * back a stale copy): `add` ids join what is on disk, `drop` ids leave it, everything else stays.
+ */
+export const changeAgentIds = (change: { add?: Iterable<string>; drop?: Iterable<string> }, dir = DIR) =>
+  locked(agentFile(dir), async () => {
+    const next = mergeAgentIds(await readAgentIds(dir), change.add, change.drop);
+    await writeAtomic(agentFile(dir), JSON.stringify(next) + '\n');
+    return next;
+  });
 
 /** Splits the browser's targets into the pages the view may show and the agent's (the marker, or an id saved before). */
 export function splitTargets(targetInfos: any[], known: Iterable<string> = []): { pages: any[]; agents: string[] } {
@@ -556,13 +577,17 @@ class Hub {
           if (id === this.shown) this.changed(targetInfo);
         } catch {}
       }, 1000);
-      const { targetInfos } = await cdp.send('Target.getTargets');
+      // The saved ids are read before the targets: a page the agent makes and registers after this point is
+      // not in `known`, so the prune below can't drop it.
       const known = await readAgentIds();
+      const { targetInfos } = await cdp.send('Target.getTargets');
       const split = splitTargets(targetInfos, known);
       this.pages.clear();
       this.agents = new Set(split.agents);
       for (const t of split.pages) this.pages.set(t.targetId, page(t));
-      if (split.agents.length !== known.length || split.agents.some((id) => !known.includes(id))) this.saveAgents(); // also prunes the closed ones
+      // Merge into the file (never overwrite it) and prune only here, only ids that no longer exist as targets.
+      const alive = new Set<string>(targetInfos.map((t: any) => t.targetId));
+      void changeAgentIds({ add: split.agents, drop: known.filter((id) => !alive.has(id)) }).catch(() => {});
       await this.pick(undefined, false);
       this.ready = true;
       this.status('ready');
@@ -589,6 +614,9 @@ class Hub {
     this.seen.clear();
     this.shown = null;
     this.session = null;
+    // Forgotten with the connection: kept, the next show() found the same url, sent no state and a panel that
+    // joined while connecting showed an empty address bar.
+    this.state = { url: '', title: '', loading: false, back: false, forward: false };
     this.clearChooser();
     this.downloads.clear();
     this.applied = '';
@@ -623,14 +651,11 @@ class Hub {
   private markAgent(id: string) {
     this.pages.delete(id);
     this.agents.add(id);
-    this.saveAgents();
-  }
-  private saveAgents() {
-    void writeAgentIds(this.agents).catch(() => {}); // only a reconnect needs it
+    void changeAgentIds({ add: [id] }).catch(() => {}); // only a reconnect needs it
   }
   private destroyed(id: string) {
     this.seen.delete(id);
-    if (this.agents.delete(id)) return this.saveAgents();
+    if (this.agents.delete(id)) return void changeAgentIds({ drop: [id] }).catch(() => {});
     const gone = this.pages.get(id);
     if (!gone) return;
     const back = this.openers(gone); // before it leaves the map: the pages that opened it, nearest first

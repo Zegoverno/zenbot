@@ -100,12 +100,15 @@ The same screens as the terminal app, with its keys, and a mouse and a phone way
   One page is visible at a time. A sign-in popup keeps its opener and returns to it when closed. **The agent's hidden
   page**: a page opened at `about:blank#zen-agent` is never shown, closed or counted by the view, even after it
   navigates elsewhere, so the agent can run long or bulk automation (it shares the profile and logins) while the
-  owner keeps browsing. Open it with `curl -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent'`, then
+  owner keeps browsing. Open it with `curl -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent'` and add the returned `id` to
+  `~/.zenbot/browser/agent-pages.json` (a JSON list; the skill web/cobrowse has the one-liner that appends it and renames a temp file), then
   `browser_tabs` `list`/`select` it and drive it with the usual tools; or, where `browser_run_code_unsafe` is enabled,
   `const cdp = await page.context().browser().newBrowserCDPSession(); await cdp.send('Target.createTarget', { url: 'about:blank#zen-agent', background: true });`
-  and `page.context().pages().find((p) => p.url().endsWith('#zen-agent'))`. Close it when done. The server remembers
-  such pages in `~/.zenbot/browser/agent-pages.json` (ids, pruned when gone); a page that navigated away while no
-  panel was open (the server disconnects 10 s after the last one) is not recognised. The
+  and `page.context().pages().find((p) => p.url().endsWith('#zen-agent'))`. Close it when done. The server
+  is connected only while a panel is open (it lets go 10 s after the last), so it can't see a page the agent
+  navigates while nobody is looking: registering the id in that file is what keeps it hidden when a panel next
+  connects. The server merges its own writes into the file (an id the agent added is never lost) and prunes ids
+  that no longer exist as pages only at connect. The
   lists are `~/.zenbot/browser/lists.json` (`GET`/`POST /api/browser/lists`, writes need `X-Zen-Web: 1`,
   only http(s) addresses). **Downloads** land in `~/Downloads` (setting `ZEN_BROWSER_DOWNLOADS`; while the panel is open,
   Chromium writes into a private staging folder and the server moves each finished file in, a clash
