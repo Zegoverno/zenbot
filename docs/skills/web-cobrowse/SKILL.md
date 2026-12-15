@@ -8,7 +8,8 @@ description: Browse the web together with the owner in the VM browser (the Brows
 The Browser tab in zen web shows one Chromium page that runs on this machine. The `browser` MCP
 server (`browser_*` tools: Playwright's MCP attached by `--cdp-endpoint` to that Chromium) drives
 the same page, so what you open, click and type, the owner sees live, and what they open is what
-you read. There is **one tab**: a page you open (or a popup) takes the view. Sign-in popups keep their opener. Unhandled dialogs time out to a default answer.
+you read. There is **one tab**: a page you open (or a popup) takes the view, except your own hidden page
+(see "A hidden page for long jobs"). Sign-in popups keep their opener. Unhandled dialogs time out to a default answer.
 
 > Installed by hand: copy this folder to `~/.zenbot/global/skills/web/cobrowse/SKILL.md` (or let
 > `save_skill` do it) and add the `browser` entry from `web/README.md` to `~/.zenbot/mcp.json`.
@@ -34,6 +35,26 @@ you read. There is **one tab**: a page you open (or a popup) takes the view. Sig
    say where you left it).
 6. **Previewing our own apps:** open `http://localhost:<port>` (the browser runs on this machine,
    so localhost is the dev server); use Browser → Local servers for the direct preview, or Web to share the page with the agent.
+
+## A hidden page for long jobs
+
+For long or bulk automation (fetching many profiles, paging through a site for an hour) don't use the
+owner's tab: it would take the view and close their page. Use a hidden agent page: same Chromium, same
+logins, never shown, closed or counted by the Browser tab, and the owner keeps using theirs.
+
+1. Open it: `curl -s -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent'` (the URL must be
+   exactly `about:blank#zen-agent`; the `#zen-agent` marker is what hides it, and it stays hidden after you navigate away).
+2. `browser_tabs` `list`, then `select` the one whose URL is `about:blank#zen-agent` (the last index), and use the
+   usual tools on it. Check each snapshot's page URL and the tab list: after other tabs close, indexes shift.
+   Without a `browser_tabs` select, tools act on the selected tab, which may be the owner's.
+3. Or, only if `browser_run_code_unsafe` is enabled, in one run: `const cdp = await page.context().browser().newBrowserCDPSession(); await cdp.send('Target.createTarget', { url: 'about:blank#zen-agent', background: true });` then
+   `const agentPage = page.context().pages().find((p) => p.url().endsWith('#zen-agent'));` (listed at once; if
+   it isn't yet, wait a moment and retry), `await agentPage.goto(...)` and work on `agentPage`.
+4. **Close it when you finish**: `agentPage.close()`, or `browser_tabs` `close` on it, or
+   `curl -s http://127.0.0.1:19222/json/close/<id>`. Don't leave pages behind.
+
+It shares the owner's logins, so rule 3 (ask before changing anything on a signed-in site) applies to it
+in full. Only the marker page is hidden: a page you open any other way still takes the view.
 
 ## Notes and summaries
 

@@ -2192,6 +2192,56 @@ try {
     await addr.fill(pageUrl);
     await addr.press('Enter');
     await untilAsync(async () => (await pixel(70, 70)) === 'red', 'the page again');
+    // The agent's hidden page (about:blank#zen-agent), made the way the skill says (Playwright over CDP, as the
+    // agent's MCP does): it never takes the view, never closes the owner's page, stays hidden after it navigates, and
+    // closing it leaves the view alone.
+    {
+      const listed = async () => (await (await fetch(`http://127.0.0.1:${BR_CDP}/json/list`)).json()).filter((t) => t.type === 'page');
+      const visible = (await listed()).find((t) => t.url === pageUrl);
+      assert.ok(visible, 'the owner\'s page is open');
+      const settle = () => new Promise((r) => setTimeout(r, 800));
+      const intact = async (what) => {
+        await settle();
+        assert.equal(await addr.inputValue(), pageUrl, `${what}: the panel still shows the owner's page`);
+        assert.ok((await listed()).some((t) => t.id === visible.id), `${what}: the owner's page is still open`);
+        assert.equal(await pixel(70, 70), 'red', `${what}: the stream is still the owner's page`);
+      };
+      const agentBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${BR_CDP}`);
+      try {
+        const context = agentBrowser.contexts()[0];
+        const cdp = await context.browser().newBrowserCDPSession();
+        const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank#zen-agent', background: true });
+        let agent;
+        await untilAsync(async () => (agent = context.pages().find((p) => p.url().endsWith('#zen-agent'))) !== undefined, 'Playwright lists the agent page');
+        assert.equal((await listed()).length, 2, 'the agent page is a second page');
+        await intact('after it opens');
+        await agent.goto(`${pageUrl}second`);
+        assert.equal(await agent.title(), 'second', 'the agent page works');
+        await intact('after it navigates away from the marker');
+        assert.equal((await listed()).length, 2, 'both pages stay open');
+        // The owner's own navigation still works beside it.
+        await addr.fill(`${pageUrl}popup`);
+        await addr.press('Enter');
+        await untilAsync(async () => (await addr.inputValue()) === `${pageUrl}popup`, 'the owner can still browse');
+        await settle();
+        assert.ok((await listed()).some((t) => t.id === targetId), 'the agent page survives the owner browsing');
+        await addr.fill(pageUrl);
+        await addr.press('Enter');
+        await untilAsync(async () => (await pixel(70, 70)) === 'red', 'the owner is back on the test page');
+        await agent.close();
+        await untilAsync(async () => (await listed()).length === 1, 'the agent page closed');
+        await intact('after it closes');
+        // The other way, with no code run in the browser: the DevTools /json/new endpoint, then the MCP's browser_tabs.
+        const made = await (await fetch(`http://127.0.0.1:${BR_CDP}/json/new?${encodeURIComponent('about:blank#zen-agent')}`, { method: 'PUT' })).json();
+        await untilAsync(async () => (await listed()).length === 2, '/json/new opens a second page');
+        await intact('after /json/new');
+        await fetch(`http://127.0.0.1:${BR_CDP}/json/close/${made.id}`);
+        await untilAsync(async () => (await listed()).length === 1, 'the /json/new page closed');
+        await intact('after it closes too');
+      } finally {
+        await agentBrowser.close();
+      }
+    }
     if (shots) await page.screenshot({ path: `${shotDir}/browser-1300.png` });
 
     // A phone: the tab opens from the chat's header, a tap clicks, a drag scrolls.

@@ -12,6 +12,17 @@
 //   takes the view and the other pages are closed; with none left, a blank one opens. A popup that
 //   can reach its opener (`window.open`: the sign-in windows of Google, GitHub…, which post back to
 //   `window.opener`) keeps the opener open, only not shown; when the popup closes the view returns to it.
+// - Agent pages: a page created with the URL `about:blank#zen-agent` (any URL whose fragment is `zen-agent`,
+//   `isAgentUrl`, and no opener) is the agent's own, hidden one, for long or bulk automation that shares the
+//   profile and logins. The Hub never shows, closes or counts it (not in `pick`, `show` or `openers`) and keeps
+//   ignoring it after it navigates away, until it is destroyed. Chromium reports the marker URL in
+//   `Target.targetCreated` and `getTargets` (the title fills in later), so it is seen at creation; a page that
+//   changes to the marker before it was ever shown is moved to the agent set. The ids are kept in
+//   `DIR/agent-pages.json` so a reconnect (the page has navigated, no marker left) still knows them; ids that no
+//   longer exist are pruned at connect. The agent makes one with `curl -X PUT 'http://127.0.0.1:19222/json/new?about:blank%23zen-agent'`
+//   and takes it with `browser_tabs` select, or inside `browser_run_code_unsafe` with a CDP
+//   `Target.createTarget {url: 'about:blank#zen-agent', background: true}` (README.md, skill web/cobrowse).
+//   Limit: a page that navigated away while the Hub was disconnected (no panel open for 10 s) is not recognised.
 // - Input: mouse, wheel, keys (`keyParams`), pasted or typed text (`Input.insertText`), and the
 //   address bar (`resolveUrl`: a web address, localhost, or a DuckDuckGo search; never `file:`,
 //   `javascript:` or other schemes). Every field from the page is checked and bounded.
@@ -158,6 +169,49 @@ export async function attachPaths(raw: unknown, max = MAX_ATTACH_FILES): Promise
   } catch {
     return null;
   }
+}
+
+// ---- the agent's hidden pages ----
+
+/** The marker: a page opened at `about:blank#zen-agent` is the agent's own, never shown. */
+export const isAgentUrl = (url: unknown): boolean => {
+  if (typeof url !== 'string') return false;
+  try {
+    return new URL(url).hash === '#zen-agent';
+  } catch {
+    return false;
+  }
+};
+
+/** A page the agent made: the marker URL and no opener (a site's `window.open` can't hide a popup this way). */
+const isAgentTarget = (t: any) => isAgentUrl(t?.url) && typeof t?.openerId !== 'string';
+
+const agentFile = (dir: string) => path.join(dir, 'agent-pages.json');
+
+/** The agent page ids last saved; a missing or broken file reads as none. */
+export async function readAgentIds(dir = DIR): Promise<string[]> {
+  try {
+    const v = JSON.parse((await readText(agentFile(dir))) ?? '[]');
+    return Array.isArray(v) ? v.filter((i): i is string => typeof i === 'string').slice(0, 200) : [];
+  } catch {
+    return [];
+  }
+}
+
+export const writeAgentIds = (ids: Iterable<string>, dir = DIR) =>
+  locked(agentFile(dir), () => writeAtomic(agentFile(dir), JSON.stringify([...ids]) + '\n'));
+
+/** Splits the browser's targets into the pages the view may show and the agent's (the marker, or an id saved before). */
+export function splitTargets(targetInfos: any[], known: Iterable<string> = []): { pages: any[]; agents: string[] } {
+  const saved = new Set(known);
+  const pages: any[] = [];
+  const agents: string[] = [];
+  for (const t of targetInfos) {
+    if (!isPage(t)) continue;
+    if (saved.has(t.targetId) || isAgentTarget(t)) agents.push(t.targetId);
+    else pages.push(t);
+  }
+  return { pages, agents };
 }
 
 // ---- the lists ----
@@ -376,6 +430,10 @@ class Hub {
   private retry: ReturnType<typeof setTimeout> | undefined;
   private idle: ReturnType<typeof setTimeout> | undefined;
   private pages = new Map<string, Page>();
+  /** The agent's hidden pages (see the header): never in `pages`, so never shown, closed or picked. */
+  private agents = new Set<string>();
+  /** The pages that have been on view; one of those is never turned into an agent page. */
+  private seen = new Set<string>();
   private shown: string | null = null;
   private session: string | null = null;
   private state: State = { url: '', title: '', loading: false, back: false, forward: false };
@@ -499,8 +557,12 @@ class Hub {
         } catch {}
       }, 1000);
       const { targetInfos } = await cdp.send('Target.getTargets');
+      const known = await readAgentIds();
+      const split = splitTargets(targetInfos, known);
       this.pages.clear();
-      for (const t of targetInfos) if (isPage(t)) this.pages.set(t.targetId, page(t));
+      this.agents = new Set(split.agents);
+      for (const t of split.pages) this.pages.set(t.targetId, page(t));
+      if (split.agents.length !== known.length || split.agents.some((id) => !known.includes(id))) this.saveAgents(); // also prunes the closed ones
       await this.pick(undefined, false);
       this.ready = true;
       this.status('ready');
@@ -523,6 +585,8 @@ class Hub {
     this.cdp?.close();
     this.cdp = null;
     this.pages.clear();
+    this.agents.clear();
+    this.seen.clear();
     this.shown = null;
     this.session = null;
     this.clearChooser();
@@ -542,18 +606,31 @@ class Hub {
   // -- pages: one at a time --
 
   private created(t: any) {
-    if (!this.ready || !isPage(t) || this.pages.has(t.targetId)) return;
+    if (!this.ready || !isPage(t) || this.pages.has(t.targetId) || this.agents.has(t.targetId)) return;
+    if (isAgentTarget(t)) return this.markAgent(t.targetId);
     this.pages.set(t.targetId, page(t));
     void this.show(t.targetId);
   }
   private changed(t: any) {
     const p = this.pages.get(t.targetId);
     if (!p || !isPage(t)) return;
+    if (!this.seen.has(t.targetId) && isAgentTarget(t)) return this.markAgent(t.targetId); // the marker arrived after creation
     p.url = t.url;
     p.title = t.title;
     if (t.targetId === this.shown) this.patch({ url: t.url, title: t.title });
   }
+  /** `id` is the agent's page: out of `pages` (never shown, closed or picked) and remembered across reconnects. */
+  private markAgent(id: string) {
+    this.pages.delete(id);
+    this.agents.add(id);
+    this.saveAgents();
+  }
+  private saveAgents() {
+    void writeAgentIds(this.agents).catch(() => {}); // only a reconnect needs it
+  }
   private destroyed(id: string) {
+    this.seen.delete(id);
+    if (this.agents.delete(id)) return this.saveAgents();
     const gone = this.pages.get(id);
     if (!gone) return;
     const back = this.openers(gone); // before it leaves the map: the pages that opened it, nearest first
@@ -599,6 +676,7 @@ class Hub {
     if (this.shown === id && this.session) return;
     const old = this.session;
     this.shown = id;
+    this.seen.add(id);
     this.session = null;
     this.clearChooser();
     if (old) {

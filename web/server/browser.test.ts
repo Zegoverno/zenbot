@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import os from 'node:os';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
-import { changeLists, placeDownload, keyParams, mouseParams, readLists, resolveUrl, shownPath } from './browser.ts';
+import { changeLists, isAgentUrl, placeDownload, keyParams, mouseParams, readAgentIds, readLists, resolveUrl, shownPath, splitTargets, writeAgentIds } from './browser.ts';
 import { acceptKey, frame, parse } from './websocket.ts';
 
 describe('the address bar', () => {
@@ -103,5 +103,31 @@ describe('downloads', () => {
   it('shows a home path with ~', () => {
     expect(shownPath('/h/Downloads/a.pdf', '/h')).toBe('~/Downloads/a.pdf');
     expect(shownPath('/mnt/x/a.pdf', '/h')).toBe('/mnt/x/a.pdf');
+  });
+});
+
+describe("the agent's hidden pages", () => {
+  it('knows the marker by its fragment', () => {
+    expect(isAgentUrl('about:blank#zen-agent')).toBe(true);
+    expect(isAgentUrl('https://www.linkedin.com/feed/#zen-agent')).toBe(true);
+    for (const u of ['about:blank', 'about:blank#zen-agents', 'https://x.com/zen-agent', '', 'not a url', null, 5]) expect(isAgentUrl(u)).toBe(false);
+  });
+  it('splits the targets: the marker, a saved id, or a page; an opened popup is never hidden', () => {
+    const t = (targetId: string, url: string, extra = {}) => ({ targetId, type: 'page', url, title: '', ...extra });
+    const { pages, agents } = splitTargets([
+      t('a', 'https://example.com/'), t('b', 'about:blank#zen-agent'), t('c', 'https://www.linkedin.com/'), t('d', 'about:blank#zen-agent', { openerId: 'a' }),
+      { targetId: 'w', type: 'service_worker', url: 'about:blank#zen-agent' },
+    ], ['c', 'gone']);
+    expect(pages.map((p) => p.targetId)).toEqual(['a', 'd']);
+    expect(agents).toEqual(['b', 'c']);
+  });
+  it('keeps the ids in a small file; a missing or broken one reads as none', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'zen-agents-'));
+    expect(await readAgentIds(dir)).toEqual([]);
+    await writeAgentIds(new Set(['x', 'y']), dir);
+    expect(await readAgentIds(dir)).toEqual(['x', 'y']);
+    writeFileSync(path.join(dir, 'agent-pages.json'), '{broken');
+    expect(await readAgentIds(dir)).toEqual([]);
+    await fsp.rm(dir, { recursive: true });
   });
 });
