@@ -92,6 +92,9 @@ pub struct State {
     pub jobs_floor: Option<i64>,
     /// Runs above the floor already reported.
     pub jobs_reported: BTreeSet<i64>,
+    /// The id of the last `notify` notice posted to the main room (None until the first look,
+    /// which starts at the newest so the old ones aren't replayed).
+    pub notices_after: Option<i64>,
     /// Room id → the `seq` of the last session message the room has had: after a reconnect, a
     /// resync or a restart the bridge posts what came after it.
     pub seen: BTreeMap<String, i64>,
@@ -157,6 +160,20 @@ impl State {
             self.jobs_reported.retain(|&i| i >= min);
         }
         out
+    }
+}
+
+impl State {
+    /// The notices to post now (those the kernel listed after the cursor, whose newest id is
+    /// `latest`); the first look only sets the cursor. The caller moves it as it posts each one.
+    pub fn new_notices<'a>(&mut self, items: &'a [serde_json::Value], latest: i64) -> Vec<&'a serde_json::Value> {
+        match self.notices_after {
+            None => {
+                self.notices_after = Some(latest);
+                vec![]
+            }
+            Some(after) => items.iter().filter(|n| n["id"].as_i64().is_some_and(|id| id > after)).collect(),
+        }
     }
 }
 
@@ -226,6 +243,22 @@ mod tests {
         let ids: Vec<i64> = s.new_runs(&runs).iter().map(|r| r["id"].as_i64().unwrap()).collect();
         assert_eq!(ids, vec![10]);
         assert_eq!(s.jobs_reported, BTreeSet::from([9, 10]), "ids the kernel no longer lists are forgotten");
+    }
+
+    #[test]
+    fn notices_start_at_the_newest_and_come_once_in_order() {
+        let mut s = State::default();
+        let all = vec![json!({ "id": 3 }), json!({ "id": 4 })];
+        assert!(s.new_notices(&all, 4).is_empty(), "the first look sets the cursor: no old notices");
+        assert_eq!(s.notices_after, Some(4));
+        let more = vec![json!({ "id": 5 }), json!({ "id": 6 })];
+        let ids: Vec<i64> = s.new_notices(&more, 6).iter().map(|n| n["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, vec![5, 6]);
+        s.notices_after = Some(5);
+        assert_eq!(s.new_notices(&more, 6).len(), 1, "only what is after the cursor");
+        let saved: State = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(saved.notices_after, Some(5), "the cursor is kept in state.json");
+        assert_eq!(serde_json::from_str::<State>("{}").unwrap().notices_after, None, "an older state.json has none");
     }
 
     #[test]

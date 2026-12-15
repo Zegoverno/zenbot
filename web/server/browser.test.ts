@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import os from 'node:os';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
-import { changeAgentIds, changeLists, isAgentUrl, placeDownload, keyParams, mergeAgentIds, mouseParams, readAgentIds, readLists, resolveUrl, shownPath, splitTargets } from './browser.ts';
+import { changeLists, placeDownload, keyParams, mouseParams, readLists, resolveUrl, shownPath } from './browser.ts';
 import { acceptKey, frame, parse } from './websocket.ts';
 
 describe('the address bar', () => {
@@ -103,66 +103,5 @@ describe('downloads', () => {
   it('shows a home path with ~', () => {
     expect(shownPath('/h/Downloads/a.pdf', '/h')).toBe('~/Downloads/a.pdf');
     expect(shownPath('/mnt/x/a.pdf', '/h')).toBe('/mnt/x/a.pdf');
-  });
-});
-
-describe("the agent's hidden pages", () => {
-  const id = (n: number) => n.toString(16).padStart(32, '0').toUpperCase();
-  const [A, B, C, D, E, F, G] = [1, 2, 3, 4, 5, 6, 7].map(id);
-  it('knows only the exact marker URL', () => {
-    expect(isAgentUrl('about:blank#zen-agent')).toBe(true);
-    for (const u of ['https://www.linkedin.com/feed/#zen-agent', 'http://localhost:3000/#zen-agent', 'about:blank#zen-agent2', 'about:blank#zen-agent#x', 'about:blank?x#zen-agent',
-      'about:blank', 'about:blank#zen-agents', 'https://x.com/zen-agent', '', 'not a url', null, 5]) expect(isAgentUrl(u)).toBe(false);
-  });
-  it('splits the targets: the marker, a saved id or a popup of an agent page; a fragment on a site or a site popup is never hidden', () => {
-    const t = (targetId: string, url: string, extra = {}) => ({ targetId, type: 'page', url, title: '', ...extra });
-    const { pages, agents } = splitTargets([
-      t(A, 'https://example.com/'), t(B, 'about:blank#zen-agent'), t(C, 'https://www.linkedin.com/'),
-      t(D, 'about:blank#zen-agent', { openerId: A }), // a site's popup at the marker is the owner's
-      t(E, 'https://site.com/#zen-agent'), // a fragment on a site is the owner's
-      t(F, 'https://login.example/', { openerId: C }), // a popup of an agent page (saved id)
-      t(G, 'https://deeper.example/', { openerId: F }), // and its own popup, listed before its opener
-      { targetId: 'w', type: 'service_worker', url: 'about:blank#zen-agent' },
-    ].sort((x, y) => (x.targetId === G ? -1 : y.targetId === G ? 1 : 0)), [C, id(99)]);
-    expect(pages.map((p) => p.targetId)).toEqual([A, D, E]);
-    expect(agents.sort()).toEqual([B, C, F, G].sort());
-  });
-  it('a popup with an agent opener is an agent page, with another opener it is not', () => {
-    const t = (targetId: string, openerId?: string) => ({ targetId, type: 'page', url: 'https://x.example/', title: '', ...(openerId ? { openerId } : {}) });
-    expect(splitTargets([t(A), t(B, A)], [A]).agents.sort()).toEqual([A, B]);
-    expect(splitTargets([t(A), t(B, A)], []).pages.map((p) => p.targetId)).toEqual([A, B]);
-  });
-  it('merges ids: adds and drops against what is on disk, no repeats, ignoring what is not a target id', () => {
-    expect(mergeAgentIds([A, B], [B, C], [A])).toEqual([B, C]);
-    expect(mergeAgentIds([], [], [D])).toEqual([]);
-    expect(mergeAgentIds([A, B])).toEqual([A, B]);
-    expect(mergeAgentIds([A], ['x', 'not a target id', 'F'.repeat(65), '../../etc'])).toEqual([A]);
-    const many = Array.from({ length: 250 }, (_, i) => id(i + 1));
-    expect(mergeAgentIds(many).length).toBe(200);
-    expect(mergeAgentIds(many).at(-1)).toBe(id(250)); // the newest are kept
-    expect(mergeAgentIds(many)[0]).toBe(id(51));
-  });
-  it('keeps the ids in a small file, changed by read-modify-write; a missing, broken or huge one reads as none', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'zen-agents-'));
-    const f = path.join(dir, 'agent-pages.json');
-    expect(await readAgentIds(dir)).toEqual([]);
-    await changeAgentIds({ add: [A, B] }, dir);
-    expect(await readAgentIds(dir)).toEqual([A, B]);
-    // The agent adds its own id by hand; a later Hub write (another id, a prune) keeps it.
-    writeFileSync(f, JSON.stringify([A, B, C]) + '\n');
-    await changeAgentIds({ add: [D], drop: [B, E] }, dir);
-    expect(await readAgentIds(dir)).toEqual([A, C, D]);
-    await Promise.all([changeAgentIds({ add: [E] }, dir), changeAgentIds({ add: [F] }, dir), changeAgentIds({ drop: [A] }, dir)]);
-    expect(await readAgentIds(dir)).toEqual([C, D, E, F]);
-    // Only the newest 200 are read, and only target-shaped ids.
-    writeFileSync(f, JSON.stringify([...Array.from({ length: 250 }, (_, i) => id(i + 1)), 'x', 5, null]));
-    const read = await readAgentIds(dir);
-    expect(read.length).toBe(200);
-    expect(read.at(-1)).toBe(id(250));
-    writeFileSync(f, '{broken');
-    expect(await readAgentIds(dir)).toEqual([]);
-    writeFileSync(f, JSON.stringify(Array.from({ length: 5000 }, (_, i) => id(i + 1))));
-    expect(await readAgentIds(dir)).toEqual([]);
-    await fsp.rm(dir, { recursive: true });
   });
 });

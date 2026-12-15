@@ -47,6 +47,13 @@ impl Kernel {
         Ok(v.as_array().cloned().or_else(|| v["runs"].as_array().cloned()).unwrap_or_default())
     }
 
+    /// Notices the agent sent with its `notify` tool after id `after`, oldest first, and the newest
+    /// id there is (GET /api/notifications).
+    pub async fn notifications(&self, after: i64, limit: u32) -> Result<(Vec<Value>, i64)> {
+        let v = self.c.get(&format!("/api/notifications?after={after}&limit={limit}")).await?;
+        Ok((v["items"].as_array().cloned().unwrap_or_default(), v["latest"].as_i64().unwrap_or(0)))
+    }
+
     /// The session's messages after `seq` (each with its `seq`), oldest first, and whether a turn
     /// is running (GET /api/sessions/{id}?after=).
     pub async fn messages_after(&self, id: &str, seq: i64) -> Result<(Vec<Value>, bool)> {

@@ -1,6 +1,7 @@
 //! zen-matrix: the owner talks to zen from any Matrix client (Beeper, Element) as well as the
 //! terminal. A separate process and a client of the kernel's client protocol, like `zen`: each
-//! Matrix room is one zen session, and job reports go to the main **zen** room. It answers only the
+//! Matrix room is one zen session, and job reports and the agent's `notify` notices (a phone ping
+//! when a long task is done or something waits for the owner) go to the main **zen** room. It answers only the
 //! owner's Matrix ID (`MATRIX_OWNER`), only end-to-end encrypted messages from the owner's
 //! cross-signed devices, and only in encrypted rooms it shares with the owner alone (the rules
 //! are in trust.rs). `!` commands are zen's shared commands (zen_client::commands). Files the
@@ -61,6 +62,8 @@ use zen_proto::client::Event;
 const DEVICE_NAME: &str = "zenbot";
 /// How often the bridge checks for finished job runs.
 const JOBS_EVERY: Duration = Duration::from_secs(60);
+/// How often it checks for notices the agent sent with `notify` (a ping should arrive soon).
+const NOTICES_EVERY: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -387,6 +390,8 @@ async fn run() -> Result<()> {
     tokio::spawn(async move { b.keep_main().await });
     let b = bridge.clone();
     tokio::spawn(async move { b.report_jobs().await });
+    let b = bridge.clone();
+    tokio::spawn(async move { b.report_notices().await });
 
     log(format!("zen-matrix running as {} for {}", bridge.bot, bridge.owner));
     c.sync(SyncSettings::default().token(first.next_batch)).await?;
@@ -792,6 +797,49 @@ impl Bridge {
                 Err(e) => log(format!("job runs: {e:#}")),
             }
             tokio::time::sleep(JOBS_EVERY).await;
+        }
+    }
+
+    /// Post the agent's `notify` notices to the main room as notices, once each, oldest first. The
+    /// cursor moves before a notice is posted (as job reports do: none twice), and not at all while
+    /// there is no main room, so they wait for it. The first look starts at the newest notice.
+    async fn report_notices(self: Arc<Self>) {
+        loop {
+            let after = self.state.lock().await.notices_after.unwrap_or(0);
+            match self.kernel.notifications(after, 50).await {
+                Ok((items, latest)) => {
+                    let (fresh, main) = {
+                        let mut s = self.state.lock().await;
+                        let first = s.notices_after.is_none();
+                        let fresh: Vec<serde_json::Value> = s.new_notices(&items, latest).into_iter().cloned().collect();
+                        if first {
+                            if let Err(e) = s.save(&self.cfg.dir) {
+                                log(format!("saving state: {e:#}"));
+                            }
+                        }
+                        (fresh, s.main_room.clone())
+                    };
+                    let room = main.and_then(|r| RoomId::parse(r).ok()).and_then(|r| self.client.get_room(&r));
+                    for n in fresh {
+                        let Some(room) = &room else {
+                            log("a notice from the agent, but no main room: it waits");
+                            break;
+                        };
+                        {
+                            let mut s = self.state.lock().await;
+                            s.notices_after = n["id"].as_i64();
+                            if let Err(e) = s.save(&self.cfg.dir) {
+                                log(format!("saving state: {e:#}"));
+                            }
+                        }
+                        if let Some(md) = relay::notice(&n) {
+                            self.post(room, Out::Note(md)).await;
+                        }
+                    }
+                }
+                Err(e) => log(format!("notifications: {e:#}")),
+            }
+            tokio::time::sleep(NOTICES_EVERY).await;
         }
     }
 

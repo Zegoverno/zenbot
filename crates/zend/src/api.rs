@@ -1356,6 +1356,17 @@ pub(crate) async fn list_job_runs(State(app): State<AppState>, Query(q): Query<R
     Ok(Json(Value::Array(runs)))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct NotificationsQuery {
+    after: Option<i64>,
+    limit: Option<i64>,
+}
+
+/// Notices the agent sent with `notify`, oldest first after `?after=` (what the Matrix bridge posts).
+pub(crate) async fn list_notifications(State(app): State<AppState>, Query(q): Query<NotificationsQuery>) -> ApiResult<Json<Value>> {
+    Ok(Json(crate::notify::list(&app.db, q.after.unwrap_or(0), q.limit.unwrap_or(50)).await.map_err(bad_request)?))
+}
+
 /// The owner's `brain` actions (`zen brain`): get, list, put, schema, lint, index.
 pub(crate) async fn brain_action(State(app): State<AppState>, Json(args): Json<Value>) -> ApiResult<Json<Value>> {
     Ok(Json(crate::brain::manage(&app.db, None, &args).await.map_err(bad_request)?))

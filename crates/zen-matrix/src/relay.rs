@@ -1,6 +1,7 @@
 //! What the bridge says, without Matrix or the network: the owner's messages read as commands or
-//! prompts, the kernel's session events turned into messages for the room, and job runs turned
-//! into reports. Everything here is pure, so it is tested without a homeserver or a kernel.
+//! prompts, the kernel's session events turned into messages for the room, and job runs and the
+//! agent's `notify` notices turned into reports. Everything here is pure, so it is tested without
+//! a homeserver or a kernel.
 
 use serde_json::Value;
 use zen_proto::client::{Event, Sent};
@@ -209,6 +210,18 @@ pub fn job_report(run: &Value) -> Option<String> {
     }
 }
 
+/// A `notify` notice for the main room: the agent's text, then where it came from (the session's
+/// title and short id; nothing when the notice names no session).
+pub fn notice(n: &Value) -> Option<String> {
+    let text = n["text"].as_str().map(str::trim).filter(|t| !t.is_empty())?;
+    let from = match (n["session"].as_str(), n["title"].as_str().map(|t| one_line(t, 60)).filter(|t| !t.is_empty())) {
+        (Some(id), Some(title)) => format!("\n\n— {title} `{}`", crate::short(id)),
+        (Some(id), None) => format!("\n\n— `{}`", crate::short(id)),
+        (None, _) => String::new(),
+    };
+    Some(format!("🔔 {text}{from}"))
+}
+
 /// `s` on one line, at most `max` characters.
 fn one_line(s: &str, max: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -412,6 +425,17 @@ mod tests {
         assert_eq!(job_report(&json!({ "job": "x", "status": "running" })), None);
         assert_eq!(job_report(&json!({ "job": "x", "status": "error", "error": "boom\nline 2" })).as_deref(), Some("⚠️ **x** failed: boom line 2"));
         assert!(job_report(&json!({ "job": "x", "status": "missed" })).is_some());
+    }
+
+    #[test]
+    fn notices_say_where_they_came_from() {
+        let id = "0f9e3c1a-7b2d-4c1e-9a8b-1234567890ab";
+        let n = json!({ "id": 1, "session": id, "title": "Zenfinance\nmock", "text": " Build done, preview at :8095, your turn. " });
+        assert_eq!(notice(&n).as_deref(), Some("🔔 Build done, preview at :8095, your turn.\n\n— Zenfinance mock `0f9e3c1a`"));
+        assert_eq!(notice(&json!({ "session": id, "title": "", "text": "hi" })).as_deref(), Some("🔔 hi\n\n— `0f9e3c1a`"));
+        assert_eq!(notice(&json!({ "session": null, "text": "hi" })).as_deref(), Some("🔔 hi"));
+        assert_eq!(notice(&json!({ "session": id, "text": "  " })), None, "nothing to say");
+        assert_eq!(notice(&json!({ "session": id })), None);
     }
 
     #[test]
