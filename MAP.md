@@ -243,7 +243,8 @@ role when it names none), `judge`. Off unless
 
 One scheduler in the kernel (`jobs/`, tables `jobs` and `job_runs`). System jobs: `sleep`,
 `wiki` (index and lint records), `skills` (archive skills unused for 90 days), `prune` (old saved
-outputs, backups, engine sessions, eval runs) and `engines` (`scripts/update-engines.sh`). Agent
+outputs, backups, engine sessions, eval runs) and `engines` (`scripts/update-engines.sh`; a Codex release
+with unclassified features makes `scripts/codex-features-pr.sh` open a pull request for the owner to review). Agent
 jobs run a prompt in a fresh `job` session and report its final answer (or a `report_file`);
 `[SILENT]` means nothing to say. Script jobs run a command with no model. Jobs are live when
 created, by the owner or the agent; a report can be posted into one of the owner's sessions

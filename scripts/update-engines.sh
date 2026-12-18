@@ -12,7 +12,8 @@
 # install). Then one real tool-free completion runs through zen-engine (`complete`, the path the
 # kernel uses for summaries); for Codex, also `zen-engine codex-features`: every Codex feature on
 # by default must be one zenbot turns off or has reviewed, so a release that adds a tool of its own
-# fails here. If the check fails, the previous version is restored. Both CLIs are started fresh for
+# fails here (and scripts/codex-features-pr.sh opens a pull request classifying the new features
+# for the owner to review; ZEN_CODEX_PR=0 turns that off). If the check fails, the previous version is restored. Both CLIs are started fresh for
 # every turn, and zen-engine asks Codex its version and models again when the binary changes, so no
 # restart is needed. When the check already fails on the
 # installed version (signed out, offline), the update is skipped instead, since a test that fails
@@ -81,6 +82,18 @@ check_model() {
     claude) { echo "$ids" | grep -m1 '^claude/.*haiku' || echo "$ids" | grep -m1 '^claude/'; } ;;
     codex) echo "$ids" | grep '^codex/' | tail -1 ;;
   esac
+}
+
+# propose_features VERSION WHY: when WHY is codex_features naming unknown features, open a pull
+# request that classifies them for the owner's review (codex-features-pr.sh; it skips one already
+# proposed). Its one-line result goes to the log and the job's report.
+propose_features() {
+  local names
+  [ -z "$CHECK_ONLY" ] || return 0
+  names=$(sed -n "s/.*codex features on by default that zenbot doesn't know: \([a-z0-9_, ]*\) (review each.*/\1/p" <<<"$2" | tr -d ',')
+  [ -n "$names" ] || return 0
+  # shellcheck disable=SC2086 # one word per feature
+  log "$("$REPO/scripts/codex-features-pr.sh" "$1" $names 2>&1 | tail -1)"
 }
 
 # codex_features: every Codex feature on by default is known to zenbot (zen-engine codex-features).
@@ -258,6 +271,7 @@ update_cli() {
     eval "$DISCARD" || true
     rolled_back "$engine" "$("${engine}_installed")" "$have" "$latest" "$why"
     ROLLED_BACK+="$engine $latest: $why; "
+    [ "$engine" != codex ] || propose_features "$latest" "$why"
   fi
 }
 
@@ -271,6 +285,7 @@ if wanted codex && command -v codex >/dev/null && ! why=$(codex_features); then
   FEATURES_FAILED=1
   record codex "${VERSION[codex]:-$(codex_installed)}" "FEATURES NOT REVIEWED: $why"
   log "codex: $why"
+  propose_features "$(codex_installed)" "$why"
 fi
 
 # ---- state for `zen status` ----
