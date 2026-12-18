@@ -54,6 +54,10 @@ const DISABLED: &[&str] = &[
     // shared across chats (zen runs MCP itself) and the GCP and gateway sign-in wizards.
     "command_sessions_world_state", "defer_goal_tools", "defer_async_user_messaging", "model_catalog_in_context",
     "model_catalog_lookup", "mcp_connection_sharing", "gcp_setup_wizard", "gateway_setup_wizard",
+    // 0.179.0: importing another agent's project memory (Claude Code's) into Codex's own memory
+    // store when a client asks (`externalAgentConfig/import`); zen never asks, and memory lives
+    // on zen's tape, so it stays off.
+    "external_agent_memory_import",
 ];
 
 /// Features on by default that were reviewed and give the model nothing to act with (transport,
@@ -83,6 +87,9 @@ const REVIEWED: &[&str] = &[
     // a TUI decoration.
     "concurrent_reasoning_summaries", "daemon_updates", "hide_model_catalog_in_context", "mcp_lazy_stdio_startup",
     "mcp_shared_repl_cwd", "omit_skill_descriptions", "pets", "pets_creation",
+    // 0.178.0–0.179.0: picking among several conversation backends (local, cloud) and the
+    // extensions status line, both in Codex's own TUI; zen drives the app server.
+    "tui_multi_backend", "tui_extensions_statusline",
 ];
 
 /// Codex's settings for every zen thread: the features in `DISABLED` off, no web search, no MCP
