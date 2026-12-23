@@ -58,6 +58,11 @@ const DISABLED: &[&str] = &[
     // store when a client asks (`externalAgentConfig/import`); zen never asks, and memory lives
     // on zen's tape, so it stays off.
     "external_agent_memory_import",
+    // 0.180.0: incrementally diffed code-mode exec definitions in the tool catalog (code mode and
+    // incremental tools are off, and zen keeps every tool in a fixed prefix) and Statsig gate
+    // decisions fetched for the harness at startup (remote flags could change what Codex does in
+    // ways zen doesn't control), so they stay off.
+    "incremental_exec_tools", "statsig_gates",
 ];
 
 /// Features on by default that were reviewed and give the model nothing to act with (transport,
