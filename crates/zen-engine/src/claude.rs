@@ -46,6 +46,8 @@ pub fn models() -> Vec<Model> {
         ..Model::default()
     };
     vec![
+        model("claude-opus-5-6", "Claude Opus 5.6", "medium", 1_000_000),
+        model("claude-sonnet-5-6", "Claude Sonnet 5.6", "medium", 1_000_000),
         model("claude-opus-5-5", "Claude Opus 5.5", "medium", 1_000_000),
         model("claude-sonnet-5-5", "Claude Sonnet 5.5", "high", 1_000_000),
         model("claude-haiku-5-5", "Claude Haiku 5.5", "medium", 1_000_000),
@@ -583,6 +585,16 @@ fn tool_name(block: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_5_6_models_are_listed_with_vendor_defaults() {
+        let catalog = models();
+        for id in ["claude/claude-opus-5-6", "claude/claude-sonnet-5-6"] {
+            let model = catalog.iter().find(|model| model.id == id).unwrap();
+            assert_eq!(model.context, Some(1_000_000));
+            assert_eq!(model.default_effort.as_deref(), Some("medium"));
+        }
+    }
 
     fn stream(event: Value) -> Value {
         json!({ "type": "stream_event", "event": event })
