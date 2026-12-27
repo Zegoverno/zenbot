@@ -1685,6 +1685,10 @@ try {
   const sideFx = page.frameLocator('.pane.view iframe[data-plugin="zenfx"]');
   await sideFx.locator('#out', { hasText: 'result: rolled 12: 4' }).waitFor();
   await sideFx.locator('#ctx', { hasText: 'slot=view pane=side' }).waitFor();
+  // Its UI is the plugin's own view, so it opens in that tab (Fx board), never as a second tab.
+  const viewTabs = page.getByRole('tablist', { name: 'Views' });
+  assert.equal(await viewTabs.getByRole('tab', { name: 'Fixture', exact: true }).count(), 0, 'no second tab for the same app');
+  assert.equal(await viewTabs.getByRole('tab', { name: 'Fx board', exact: true }).getAttribute('aria-selected'), 'true', 'the result shows in the plugin view\'s tab');
   const pluginDraft = page.getByRole('region', { name: 'plugin draft' });
   await pluginDraft.getByText('/danger malicious init', { exact: true }).waitFor();
   assert.match(await pluginDraft.innerText(), /DRAFT FROM ZENFX/i);
@@ -1702,7 +1706,7 @@ try {
   await box.fill('What does it show?');
   await box.press('Enter');
   await until(() => prompts.at(-1)?.endsWith('What does it show?'), 'the prompt reaches the kernel');
-  assert.equal(prompts.at(-1), '<app_context>\n<plugin name="Fixture">\nBoard shows 4\n</plugin>\n</app_context>\n\nWhat does it show?');
+  assert.equal(prompts.at(-1), '<app_context>\n<plugin name="Fx board">\nBoard shows 4\n</plugin>\n</app_context>\n\nWhat does it show?');
   await page.getByText('Streaming answer, done.').last().waitFor();
   await box.fill('And now?');
   await box.press('Enter');
@@ -1710,22 +1714,22 @@ try {
   // Plugin context shows as a chip before it goes; its images are saved to ~/inbox and named by path.
   await sideFx.getByRole('button', { name: 'Pin' }).click();
   await sideFx.locator('#out', { hasText: 'pinned' }).waitFor();
-  const chip = page.getByLabel('context from Fixture', { exact: true });
-  await chip.getByText('Fixture: #1 button.hero').waitFor();
+  const chip = page.getByLabel('context from Fx board', { exact: true });
+  await chip.getByText('Fx board: #1 button.hero').waitFor();
   assert.equal(await chip.locator('img').count(), 1, 'only the PNG is kept, not the text/html "image"');
   await chip.getByText('saving…').waitFor({ state: 'detached' });
   await box.fill('Fix #1');
   await box.press('Enter');
   await until(() => prompts.at(-1)?.endsWith('Fix #1'), 'the pinned prompt reaches the kernel');
-  const pinned = prompts.at(-1).match(/^<app_context>\n<plugin name="Fixture">\n#1 button\.hero\n\(attached ~\/inbox\/(\d{4}-\d{2}-\d{2}\/fixture-\d+-1\.png)\)\n<\/plugin>\n<\/app_context>\n\nFix #1$/);
+  const pinned = prompts.at(-1).match(/^<app_context>\n<plugin name="Fx board">\n#1 button\.hero\n\(attached ~\/inbox\/(\d{4}-\d{2}-\d{2}\/fx-board-\d+-1\.png)\)\n<\/plugin>\n<\/app_context>\n\nFix #1$/);
   assert.ok(pinned, `pinned prompt: ${prompts.at(-1)}`);
   assert.equal(readFileSync(path.join(HOME, 'inbox', pinned[1])).toString('base64'), 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==');
-  assert.equal(await page.getByLabel('context from Fixture', { exact: true }).count(), 0, 'the chip goes with the prompt');
+  assert.equal(await page.getByLabel('context from Fx board', { exact: true }).count(), 0, 'the chip goes with the prompt');
   await page.getByText('Streaming answer, done.').last().waitFor();
   // Removing the chip keeps the context out of the prompt.
   await sideFx.getByRole('button', { name: 'Say' }).click();
-  await page.getByLabel('context from Fixture', { exact: true }).waitFor();
-  await page.getByRole('button', { name: 'remove context from Fixture' }).click();
+  await page.getByLabel('context from Fx board', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'remove context from Fx board' }).click();
   await box.fill('Nothing attached');
   await box.press('Enter');
   await until(() => prompts.at(-1) === 'Nothing attached', 'a removed chip is not sent');

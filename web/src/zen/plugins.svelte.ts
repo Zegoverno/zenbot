@@ -326,11 +326,14 @@ export const chat = {
 
 // ---- the side panel a plugin command fills ----
 
+// When the plugin already has a view with the same UI (zenfitness' Training tab), the result opens
+// in that view's tab (`view`), so the same app never shows as two tabs.
 export const panel = $state({
-  current: null as null | { plugin: string; ui: string; title: string; input: Record<string, unknown>; result: ToolResult; n: number },
+  current: null as null | { plugin: string; ui: string; title: string; input: Record<string, unknown>; result: ToolResult; n: number; view?: string },
 });
 let shown = 0;
 export function showPanel(plugin: string, ui: string, title: string, input: Record<string, unknown>, result: ToolResult) {
-  panel.current = { plugin, ui, title, input, result, n: ++shown };
-  openTab('panel');
+  const v = views().find((x) => x.plugin === plugin && x.ui === ui);
+  panel.current = { plugin, ui, title: v?.title ?? title, input, result, n: ++shown, view: v?.key };
+  openTab(v ? v.key : 'panel');
 }
