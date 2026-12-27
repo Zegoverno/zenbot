@@ -109,7 +109,7 @@
     ...TABS.map((t) => ({ ...t, icon: t.key })),
     ...pluginViews().map((v) => ({ key: v.key, label: v.title, icon: hasIcon(v.icon) ? v.icon : 'plugin' })),
     ...(app.session ? [{ key: 'browser', label: 'Browser', icon: 'browser' }] : []),
-    ...(app.screen === 'chat' && !app.narrow && panel.current ? [{ key: 'panel', label: panel.current.title, icon: 'plugin' }] : []),
+    ...(app.screen === 'chat' && !app.narrow && panel.current && !panel.current.view ? [{ key: 'panel', label: panel.current.title, icon: 'plugin' }] : []),
   ]);
 
   // The theme as shown: auto follows the system until the ring's toggle picks light or dark.
@@ -584,13 +584,14 @@
       {:else if app.view === 'browser'}
         <header class="vh"><h2>Browser</h2><span class="sp"></span>{@render vclose()}</header>
         <div class="frame"><BrowserPanel /></div>
-      {:else if app.view === 'panel' && panel.current}
+      {:else if app.view === 'panel' && panel.current && !panel.current.view}
         <header class="vh"><h2>{panel.current.title}</h2><span class="sp"></span>{@render vclose()}</header>
         <div class="frame">{#key panel.current.n}<PluginFrame plugin={panel.current.plugin} ui={panel.current.ui} pane={app.screen === 'chat' ? 'side' : 'home'} slot="view" title={panel.current.title} input={panel.current.input} result={panel.current.result} />{/key}</div>
       {:else if app.view && findView(app.view)}
         {@const pv = findView(app.view)!}
+        {@const pr = panel.current?.view === pv.key ? panel.current : null}
         <header class="vh"><h2>{pv.title}</h2><span class="sp"></span>{@render vclose()}</header>
-        <div class="frame">{#key pv.key}<PluginFrame plugin={pv.plugin} ui={pv.ui} pane={app.screen === 'chat' ? 'side' : 'home'} slot="view" title={pv.title} />{/key}</div>
+        <div class="frame">{#key `${pv.key}/${pr?.n ?? 0}`}<PluginFrame plugin={pv.plugin} ui={pv.ui} pane={app.screen === 'chat' ? 'side' : 'home'} slot="view" title={pv.title} input={pr?.input} result={pr?.result} />{/key}</div>
       {:else}
         <header class="vh"><h2>{app.view ? app.view.replace(/^plugin:/, '') : ''}</h2><span class="sp"></span>{@render vclose()}</header>
         <div class="empty">This view isn't available: its plugin is off or removed.</div>
